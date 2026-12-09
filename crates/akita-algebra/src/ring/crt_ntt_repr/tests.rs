@@ -633,3 +633,53 @@ fn fused_signed_digit_transform_preserves_coefficients() {
         ntt: CyclotomicCrtNtt<i32, 6, 64>,
     }
 }
+
+#[test]
+fn assign_centered_i32_cyclic_matches_from_ring_cyclic() {
+    use jolt_field::Ring;
+
+    type F = Prime128Offset6A23801F;
+    const D: usize = 64;
+    let params = CrtNttParamSet::<i32, Q128_NUM_PRIMES, D>::new(q128_primes());
+    let lut = CenteredMontLut::<i32, Q128_NUM_PRIMES>::new(&params, 500);
+    let cases: [([i32; D], bool); 3] = [
+        (
+            std::array::from_fn(|i| match i % 5 {
+                0 => 0,
+                1 => 500,
+                2 => -500,
+                3 => (i as i32 * 13) % 499,
+                _ => -((i as i32 * 17) % 499),
+            }),
+            true,
+        ),
+        (
+            std::array::from_fn(|i| if i % 2 == 0 { 1 } else { -1 }),
+            true,
+        ),
+        (
+            std::array::from_fn(|i| {
+                let mag = 5_000 + (i as i32) * 791;
+                if i % 2 == 0 {
+                    mag
+                } else {
+                    -mag
+                }
+            }),
+            false,
+        ),
+    ];
+    let dirty_ring = CyclotomicRing::<F, D>::from_coefficients([F::from_u64(77); D]);
+    for (coeffs, use_lut) in cases {
+        let expected_ring =
+            CyclotomicRing::<F, D>::from_coefficients(coeffs.map(|v| F::from_i64(i64::from(v))));
+        let expected_ntt = CyclotomicCrtNtt::from_ring_cyclic(&expected_ring, &params);
+        let mut actual = CyclotomicCrtNtt::from_ring_cyclic(&dirty_ring, &params);
+        // SAFETY: `use_lut` cases satisfy `|coeff| <= 500`, within `lut`'s bound.
+        unsafe {
+            actual.assign_centered_i32_cyclic(&coeffs, &params, use_lut.then_some(&lut));
+        }
+        assert_eq!(actual, expected_ntt, "use_lut={use_lut}");
+        assert_eq!(actual.to_ring_cyclic::<F>(&params), expected_ring);
+    }
+}

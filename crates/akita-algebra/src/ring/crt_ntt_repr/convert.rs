@@ -208,6 +208,23 @@ impl<'a, W: PrimeWidth, const K: usize, const D: usize> CenteredI16NttConverter<
 }
 
 impl<W: PrimeWidth, const K: usize, const D: usize> CrtNttParamSet<W, K, D> {
+    /// The ring element whose coefficients are the centered CRT lifts of
+    /// `residues[k][i]`, each in `[0, p_k)`, reduced into the field. The lift
+    /// is the true coefficient when its magnitude is below half the product
+    /// of the primes.
+    pub fn ring_from_coefficient_residues<F: CrtNttConvertibleField>(
+        &self,
+        residues: &[[W; D]; K],
+    ) -> CyclotomicRing<F, D> {
+        let mut centered = *residues;
+        for (limb, prime) in centered.iter_mut().zip(self.primes.iter()) {
+            for residue in limb {
+                *residue = prime.center(*residue);
+            }
+        }
+        CyclotomicRing::from_coefficients(self.reconstruct::<F>(&centered))
+    }
+
     /// Write the Montgomery residues of the centered coefficients of `ring`
     /// modulo every CRT prime into `out`, in `(-p, p)` and coefficient order.
     pub(super) fn field_residues<F: CrtNttConvertibleField>(
@@ -569,6 +586,38 @@ impl<W: PrimeWidth, const K: usize, const D: usize> CyclotomicCrtNtt<W, K, D> {
 
         let coefficients = params.reconstruct::<F>(&canonical);
         CyclotomicRing::from_coefficients(coefficients)
+    }
+
+    /// Overwrite `self` with the cyclic CRT-NTT of centered `i32` coefficients.
+    ///
+    /// # Safety
+    /// When `lut` is `Some`, every entry in `coeffs` must lie within `lut`'s bound.
+    pub unsafe fn assign_centered_i32_cyclic(
+        &mut self,
+        coeffs: &[i32; D],
+        params: &CrtNttParamSet<W, K, D>,
+        lut: Option<&CenteredMontLut<W, K>>,
+    ) {
+        for (k, ((limb, prime), tw)) in self
+            .limbs
+            .iter_mut()
+            .zip(params.primes.iter())
+            .zip(params.twiddles.iter())
+            .enumerate()
+        {
+            if let Some(lut) = lut {
+                for (dst, &coeff) in limb.iter_mut().zip(coeffs.iter()) {
+                    // SAFETY: caller guarantees `coeff` is covered by `lut`.
+                    *dst = unsafe { lut.get_unchecked(k, coeff) };
+                }
+            } else {
+                let reducer = CenteredMontReducer::new(*prime);
+                for (dst, &coeff) in limb.iter_mut().zip(coeffs.iter()) {
+                    *dst = reducer.reduce_i32(coeff);
+                }
+            }
+            forward_ntt_cyclic(limb, *prime, tw, params.kernel_plan);
+        }
     }
 
     /// Convert a coefficient-form ring element into CRT+**cyclic** NTT domain

@@ -654,3 +654,352 @@ impl<W: PrimeWidth, const K: usize, const D: usize> CyclotomicCrtNtt<W, K, D> {
         }
     }
 }
+
+impl<const K: usize, const D: usize> CyclotomicCrtNtt<i32, K, D> {
+    /// Transform one centered-`i16` ring into a single negacyclic i32 CRT limb.
+    #[inline]
+    pub fn forward_ntt_centered_i16_limb(
+        dst: &mut [MontCoeff<i32>; D],
+        coefficients: &[i16; D],
+        limb: usize,
+        params: &CrtNttParamSet<i32, K, D>,
+    ) {
+        let prime = params.primes[limb];
+        let twiddles = &params.twiddles[limb];
+        #[cfg(target_arch = "aarch64")]
+        if params.kernel_plan.uses_neon() {
+            // SAFETY: `dst` and `coefficients` are disjoint arrays of length `D`.
+            unsafe {
+                neon::forward_ntt_centered_i16_i32(dst, coefficients, prime, twiddles);
+            }
+            return;
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if crate::ntt::butterfly::use_x86_transform_ntt::<D>(params.kernel_plan) {
+            // SAFETY: `use_x86_transform_ntt` verified AVX2 and `D >= 64`.
+            unsafe {
+                avx::forward_ntt_centered_i16_i32(
+                    dst,
+                    coefficients,
+                    prime,
+                    twiddles,
+                    params.kernel_plan.uses_avx512_transform(),
+                );
+            }
+            return;
+        }
+        for (slot, &digit) in dst.iter_mut().zip(coefficients.iter()) {
+            *slot = prime.from_canonical(i32::from(digit));
+        }
+        forward_ntt(dst, prime, twiddles, params.kernel_plan);
+    }
+
+    /// # Safety
+    /// `D >= 32`, `D % 4 == 0`, and `dst_packed` must be valid for
+    /// `((D / 4) - 1) * dst_vec_stride + 4` writable `MontCoeff<i32>` elements.
+    #[inline]
+    pub unsafe fn forward_ntt_centered_i16_limb_centered_packed(
+        dst_packed: *mut MontCoeff<i32>,
+        dst_vec_stride: usize,
+        coefficients: &[i16; D],
+        limb: usize,
+        params: &CrtNttParamSet<i32, K, D>,
+    ) {
+        debug_assert!(D >= 32 && D.is_multiple_of(4));
+        let prime = params.primes[limb];
+        #[cfg(target_arch = "aarch64")]
+        if params.uses_lazy_i32_dot() {
+            let twiddles = &params.twiddles[limb];
+            // SAFETY: caller guarantees `dst_packed` is valid for packed scatter
+            // and `uses_lazy_i32_dot()` proves NEON support.
+            neon::forward_ntt_centered_i16_i32_centered_packed(
+                dst_packed,
+                dst_vec_stride,
+                coefficients,
+                prime,
+                twiddles,
+            );
+            return;
+        }
+        let mut tmp = [MontCoeff::from_raw(0i32); D];
+        Self::forward_ntt_centered_i16_limb(&mut tmp, coefficients, limb, params);
+        for j_vec in 0..(D / 4) {
+            let src = j_vec * 4;
+            let dst = dst_packed.add(j_vec * dst_vec_stride);
+            for lane in 0..4 {
+                *dst.add(lane) = MontCoeff::from_raw(prime.center(tmp[src + lane].raw()));
+            }
+        }
+    }
+
+    /// # Safety
+    /// `count <= cols_per_group`, `count <= 20`, `D % 4 == 0`, `acc_ptrs.len() == rhs_bases.len()`.
+    /// `lhs_base` and `rhs_bases[b]` must hold centered `MontCoeff<i32>` (`|raw| <= p/2`) for their
+    /// packed tiles; `acc_ptrs[b]` must be mutually disjoint and writable for `limb_count * D`.
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "prover-only FFI-style kernel passes unpacked pointers and packed-tile geometry"
+    )]
+    pub unsafe fn pointwise_dot_acc_limb_packed_blocks(
+        acc_ptrs: &[*mut MontCoeff<i32>],
+        lhs_base: *const MontCoeff<i32>,
+        rhs_bases: &[*const MontCoeff<i32>],
+        count: usize,
+        cols_per_group: usize,
+        limb_count: usize,
+        prime_idx: usize,
+        params: &CrtNttParamSet<i32, K, D>,
+    ) {
+        debug_assert!(count <= 20);
+        debug_assert!(count <= cols_per_group);
+        debug_assert!(D.is_multiple_of(4));
+        debug_assert_eq!(acc_ptrs.len(), rhs_bases.len());
+        if count == 0 || acc_ptrs.is_empty() || limb_count == 0 {
+            return;
+        }
+        let prime = params.primes[prime_idx];
+        #[cfg(target_arch = "aarch64")]
+        if params.uses_lazy_i32_dot() {
+            // SAFETY: `MontCoeff<i32>` is `#[repr(transparent)]` over `i32`,
+            // so slice pointers have identical layout and alignment.
+            let acc_i32 =
+                std::slice::from_raw_parts(acc_ptrs.as_ptr().cast::<*mut i32>(), acc_ptrs.len());
+            let rhs_i32 = std::slice::from_raw_parts(
+                rhs_bases.as_ptr().cast::<*const i32>(),
+                rhs_bases.len(),
+            );
+            neon::pointwise_dot_acc_i32_packed_limbs(
+                acc_i32,
+                lhs_base.cast::<i32>(),
+                rhs_i32,
+                count,
+                cols_per_group,
+                limb_count,
+                D,
+                prime.p,
+                prime.pinv,
+            );
+            return;
+        }
+
+        let p = prime.p;
+        let pinv = prime.pinv;
+        let num_j_vecs = D / 4;
+        let lhs_j_stride = cols_per_group * limb_count * 4;
+        let rhs_j_stride = cols_per_group * 4;
+        for (&acc_ptr, &rhs_ptr) in acc_ptrs.iter().zip(rhs_bases.iter()) {
+            for limb in 0..limb_count {
+                for j_vec in 0..num_j_vecs {
+                    for lane in 0..4 {
+                        let mut raw_sum = 0_i64;
+                        for m in 0..count {
+                            let l_off = j_vec * lhs_j_stride + (m * limb_count + limb) * 4 + lane;
+                            let r_off = j_vec * rhs_j_stride + m * 4 + lane;
+                            // SAFETY: caller guarantees valid packed inputs.
+                            let (l, r) = unsafe {
+                                ((*lhs_base.add(l_off)).raw(), (*rhs_ptr.add(r_off)).raw())
+                            };
+                            raw_sum += i64::from(l) * i64::from(r);
+                        }
+                        let correction = (raw_sum as i32).wrapping_mul(pinv);
+                        let reduced =
+                            ((raw_sum - i64::from(correction) * i64::from(p)) >> 32) as i32;
+                        let reduced = prime.reduce_range(MontCoeff::from_raw(reduced));
+                        let a_off = limb * D + j_vec * 4 + lane;
+                        // SAFETY: caller guarantees `acc_ptr` is uniquely writable for `limb_count * D`.
+                        let acc_slot = unsafe { &mut *acc_ptr.add(a_off) };
+                        let sum = MontCoeff::from_raw(acc_slot.raw().wrapping_add(reduced.raw()));
+                        *acc_slot = prime.reduce_range(sum);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod centered_strided_tests {
+    use super::*;
+    use crate::ntt::tables::{Q32_NUM_PRIMES, Q32_PRIMES};
+    use crate::ntt::NttKernelPlan;
+
+    fn assert_packed_dot_matches_reference<const D: usize>(
+        params: &CrtNttParamSet<i32, Q32_NUM_PRIMES, D>,
+    ) {
+        let num_j_vecs = D / 4;
+        for prime_idx in 0..Q32_NUM_PRIMES {
+            let prime = params.primes[prime_idx];
+            let (half, p) = (prime.p / 2, i128::from(prime.p));
+            let inv_r = i128::from(prime.to_canonical(MontCoeff::from_raw(1)));
+            for limb_count in [2usize, 3, 5] {
+                for count in [1usize, 5, 10, 15, 18, 20] {
+                    let cols_per_group = count.max(5);
+                    let (lhs_stride, rhs_stride) =
+                        (cols_per_group * limb_count * 4, cols_per_group * 4);
+                    for blocks in [1usize, 2, 3, 5, 8] {
+                        let lhs: Vec<_> = (0..num_j_vecs * lhs_stride)
+                            .map(|idx| {
+                                let (j_vec, rem) = (idx / lhs_stride, idx % lhs_stride);
+                                let (ml, lane) = (rem / 4, rem % 4);
+                                let (m, limb, i) =
+                                    (ml / limb_count, ml % limb_count, j_vec * 4 + lane);
+                                MontCoeff::from_raw(match (limb + m + i) % 4 {
+                                    0 => half,
+                                    1 => -half,
+                                    2 => half - m as i32 - limb as i32,
+                                    _ => -(half - i as i32),
+                                })
+                            })
+                            .collect();
+                        let rhs: Vec<_> = (0..blocks * num_j_vecs * rhs_stride)
+                            .map(|idx| {
+                                let (b, rem) = (
+                                    idx / (num_j_vecs * rhs_stride),
+                                    idx % (num_j_vecs * rhs_stride),
+                                );
+                                let (j_vec, r2) = (rem / rhs_stride, rem % rhs_stride);
+                                let (m, i) = (r2 / 4, j_vec * 4 + r2 % 4);
+                                MontCoeff::from_raw(if (b + m + i) % 2 == 0 { half } else { -half })
+                            })
+                            .collect();
+                        let mut acc: Vec<_> = (0..blocks * limb_count * D)
+                            .map(|idx| {
+                                let (b, rem) = (idx / (limb_count * D), idx % (limb_count * D));
+                                let (limb, i) = (rem / D, rem % D);
+                                MontCoeff::from_raw(if (b + limb + i) % 2 == 0 {
+                                    prime.p - 1
+                                } else {
+                                    ((i + limb * 17) as i32 * 137) % prime.p
+                                })
+                            })
+                            .collect();
+                        let expected = acc.clone();
+                        let acc_ptrs: Vec<_> = (0..blocks)
+                            .map(|b| acc[b * limb_count * D..].as_mut_ptr())
+                            .collect();
+                        let rhs_ptrs: Vec<_> = (0..blocks)
+                            .map(|b| rhs[b * num_j_vecs * rhs_stride..].as_ptr())
+                            .collect();
+                        // SAFETY: disjoint slices sized for the packed layout.
+                        unsafe {
+                            CyclotomicCrtNtt::pointwise_dot_acc_limb_packed_blocks(
+                                &acc_ptrs,
+                                lhs.as_ptr(),
+                                &rhs_ptrs,
+                                count,
+                                cols_per_group,
+                                limb_count,
+                                prime_idx,
+                                params,
+                            );
+                        }
+                        for b in 0..blocks {
+                            for limb in 0..limb_count {
+                                for i in 0..D {
+                                    let (j_vec, lane) = (i / 4, i % 4);
+                                    let sum: i128 = (0..count)
+                                        .map(|m| {
+                                            let l = lhs[j_vec * lhs_stride
+                                                + (m * limb_count + limb) * 4
+                                                + lane]
+                                                .raw();
+                                            let r = rhs[b * num_j_vecs * rhs_stride
+                                                + j_vec * rhs_stride
+                                                + m * 4
+                                                + lane]
+                                                .raw();
+                                            i128::from(l) * i128::from(r)
+                                        })
+                                        .sum();
+                                    let a_idx = (b * limb_count + limb) * D + i;
+                                    let exp_tot = (i128::from(expected[a_idx].raw())
+                                        + (sum.rem_euclid(p) * inv_r).rem_euclid(p))
+                                    .rem_euclid(p);
+                                    assert_eq!(i128::from(acc[a_idx].raw()).rem_euclid(p), exp_tot);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_packed_centered_ntt_matches_contiguous<const D: usize>(
+        params: &CrtNttParamSet<i32, Q32_NUM_PRIMES, D>,
+    ) {
+        let (cols_per_group, num_j_vecs, vec_stride) = (20usize, D / 4, 80usize);
+        let patterns: [[i16; D]; 5] = [
+            [0; D],
+            [i16::MAX; D],
+            [i16::MIN; D],
+            std::array::from_fn(|i| if i % 2 == 0 { 8192 } else { -8192 }),
+            std::array::from_fn(|i| ((i as i32 * 257 - 113) % 16385 - 8192) as i16),
+        ];
+        let mut scalar_params = params.clone();
+        scalar_params.kernel_plan = NttKernelPlan::SCALAR;
+        let sentinel = MontCoeff::from_raw(0x55aa_55aa_u32 as i32);
+        for limb in 0..Q32_NUM_PRIMES {
+            let prime = params.primes[limb];
+            for (pat_idx, coeffs) in patterns.iter().enumerate() {
+                let mut reference = [MontCoeff::from_raw(0i32); D];
+                CyclotomicCrtNtt::forward_ntt_centered_i16_limb(
+                    &mut reference,
+                    coeffs,
+                    limb,
+                    &scalar_params,
+                );
+                for slot in &mut reference {
+                    *slot = MontCoeff::from_raw(prime.center(slot.raw()));
+                }
+                let col = (pat_idx * 3 + limb) % cols_per_group;
+                let mut packed = vec![sentinel; num_j_vecs * vec_stride];
+                // SAFETY: `packed` has `num_j_vecs * vec_stride` elements and `col < cols_per_group`.
+                unsafe {
+                    CyclotomicCrtNtt::forward_ntt_centered_i16_limb_centered_packed(
+                        packed.as_mut_ptr().add(col * 4),
+                        vec_stride,
+                        coeffs,
+                        limb,
+                        params,
+                    );
+                }
+                for j_vec in 0..num_j_vecs {
+                    for m in 0..cols_per_group {
+                        for lane in 0..4 {
+                            let expected = if m == col {
+                                reference[j_vec * 4 + lane].raw()
+                            } else {
+                                sentinel.raw()
+                            };
+                            assert_eq!(
+                                packed[(j_vec * cols_per_group + m) * 4 + lane].raw(),
+                                expected
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_centered_ntt_and_dot_match_reference() {
+        for plan in [None, Some(NttKernelPlan::SCALAR)] {
+            macro_rules! check_ntt {
+                ($d:expr) => {{
+                    let mut p = CrtNttParamSet::<i32, Q32_NUM_PRIMES, $d>::new(Q32_PRIMES);
+                    if let Some(k) = plan {
+                        p.kernel_plan = k;
+                    }
+                    assert_packed_centered_ntt_matches_contiguous(&p);
+                    p
+                }};
+            }
+            let p32 = check_ntt!(32);
+            let _ = (check_ntt!(64), check_ntt!(128), check_ntt!(1024));
+            assert_packed_dot_matches_reference(&p32);
+        }
+    }
+}
