@@ -33,6 +33,13 @@ impl<F: Field> CommitmentSource<F> for crate::DensePoly<F> {
     where
         F: CanonicalEncoding,
     {
+        if let Some((neg_abs, pos)) = self.verified_centered_reach() {
+            if pos <= centering_threshold
+                && neg_abs <= modulus.saturating_sub(centering_threshold.saturating_add(1))
+            {
+                return Ok((neg_abs, pos));
+            }
+        }
         Ok(crate::opaque::centered_reach_of_field_coeffs(
             &self.field_coeffs()[..self.nonzero_coeff_len()],
             modulus,

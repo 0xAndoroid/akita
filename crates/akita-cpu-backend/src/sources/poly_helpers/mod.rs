@@ -4,13 +4,23 @@
 //! position-partitioned accumulation strategies, and the final witness
 //! construction used by dense, one-hot, and sparse-ring backends.
 
+mod decompose_fold_device;
 mod decompose_fold_partitioned;
 mod narrow_accum;
 mod rotated_accum;
 mod windowed_accum;
 
+pub use decompose_fold_device::{
+    DecomposeFoldDevice, DenseDecomposeFoldInput, DECOMPOSE_FOLD_DEVICE,
+};
 pub use decompose_fold_partitioned::balanced_ring_decompose_fold_partitioned;
-pub(crate) use decompose_fold_partitioned::{element_partitioned_decompose_fold, WidePlan};
+#[cfg(test)]
+pub(crate) use decompose_fold_partitioned::element_partitioned_decompose_fold;
+pub(crate) use decompose_fold_partitioned::{
+    element_partitioned_decompose_fold_witnesses, WidePlan,
+};
+#[cfg(target_arch = "aarch64")]
+pub(crate) use narrow_accum::PreparedNarrowTerms;
 pub(crate) use windowed_accum::{I8DigitSpan, WindowedChallenge};
 
 #[cfg(target_arch = "aarch64")]

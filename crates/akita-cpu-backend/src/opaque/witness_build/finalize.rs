@@ -2,9 +2,11 @@ use super::assembly::GroupFoldedOpening;
 use super::compression_emission::{emit_packed_negative_binary, quotient_digits};
 use super::compression_witness::{CompressionSourceId, CompressionWitnessMaterialization};
 use super::relation_quotient::{compute_multi_group_relation_quotient, RelationQuotientOutput};
-use crate::kernels::linear::decompose_commit_blocks_into;
+use crate::kernels::linear::decompose_commit_blocks_prover_into;
+use crate::opaque::sumcheck::{assume_initialized_fold_output, uninitialized_fold_output};
 use crate::opaque::RecursiveWitnessFlat;
 use crate::opaque::{OperationCtx, RuntimeRingSwitchProveBackend};
+use crate::page_aligned::ProverDigitBlocks;
 use crate::protocol::validate_chunked_witness_cfg;
 use crate::sources::packed_digits::PackedSignedDigitWriter;
 #[cfg(feature = "response-model-diagnostics")]
@@ -13,13 +15,14 @@ use crate::validation::validate_i8_setup_log_basis;
 use akita_algebra::ring::cyclotomic::BalancedDecomposePow2Params;
 use akita_error::AkitaError;
 use akita_params::{
-    dispatch_for_field, r_decomp_levels, CommitmentRingDims, CommittedGroupParams, RingRole,
-    WitnessLayout, WitnessUnitLayout,
+    dispatch_for_field, r_decomp_levels, CommitmentRingDims, CommittedGroupParams,
+    OpeningClaimsLayout, RingRelationMode, RingRole, WitnessLayout, WitnessUnitLayout,
 };
 use akita_serialization::AkitaSerialize;
 use akita_types::{
-    emit_witness_e_planes, emit_witness_t_planes, DigitBlocks, RingRelationInstance, RingVec,
+    emit_witness_e_planes, DigitBlocks, RingRelationInstance, RingVec, WitnessCoefficientSink,
 };
+use jolt_field::solinas::parallel::*;
 use jolt_field::{CanonicalEncoding, Field, Ring};
 
 /// Consumer-owned per-group inputs retained for recursive witness construction.
@@ -217,7 +220,7 @@ pub(crate) struct PreparedRingSwitchGroup<F: Field + CanonicalEncoding> {
     pub(crate) params: akita_params::GroupOpenPhaseParams,
     pub(crate) role_dims: CommitmentRingDims,
     pub(crate) e_hat: DigitBlocks,
-    pub(crate) t_hat: DigitBlocks,
+    pub(crate) t_hat: ProverDigitBlocks,
     /// Block-major native-A rows: `[block][A row][coefficient]`.
     pub(crate) recomposed_inner_rows: RingVec<F>,
     pub(crate) folded_opening: GroupFoldedOpening<F>,
@@ -427,7 +430,7 @@ fn build_witness_unit<F: Field + CanonicalEncoding>(
                     F,
                     group.role_dims.d_b(),
                     |D_B| {
-                        emit_witness_t_planes::<D_A, D_B>(
+                        emit_prover_t_planes::<D_A, D_B>(
                             &mut **out,
                             unit,
                             num_claims,
@@ -442,6 +445,217 @@ fn build_witness_unit<F: Field + CanonicalEncoding>(
         )?;
     }
     Ok(())
+}
+
+fn emit_prover_t_planes<const D_A: usize, const D_ROLE: usize>(
+    out: &mut impl WitnessCoefficientSink,
+    unit: &WitnessUnitLayout,
+    num_claims: usize,
+    n_a: usize,
+    depth_outer: usize,
+    digits: &ProverDigitBlocks,
+    source_num_live_blocks: usize,
+) -> Result<(), AkitaError> {
+    if !D_A.is_multiple_of(D_ROLE) {
+        return Err(AkitaError::InvalidSetup(
+            "witness T dimensions must satisfy D_ROLE | D_A".into(),
+        ));
+    }
+    digits.ensure_stride::<D_ROLE>()?;
+    let planes_per_block = akita_error::checked::product([n_a, D_A / D_ROLE, depth_outer])
+        .ok_or_else(|| AkitaError::InvalidSetup("witness T source stride overflow".into()))?;
+    let expected =
+        akita_error::checked::product([num_claims, source_num_live_blocks, planes_per_block])
+            .ok_or_else(|| AkitaError::InvalidSetup("witness T source length overflow".into()))?;
+    if digits.total_planes() != expected {
+        return Err(AkitaError::InvalidSize {
+            expected,
+            actual: digits.total_planes(),
+        });
+    }
+    let flat = digits.typed_planes::<D_ROLE>()?;
+    if unit.num_live_blocks() == 0 {
+        return Ok(());
+    }
+    let blocks = unit.global_block_range();
+    if blocks.end > source_num_live_blocks {
+        return Err(AkitaError::InvalidSize {
+            expected: source_num_live_blocks,
+            actual: blocks.end,
+        });
+    }
+    let len = (blocks.end - blocks.start)
+        .checked_mul(planes_per_block)
+        .ok_or_else(|| AkitaError::InvalidSetup("witness T plane count overflow".into()))?;
+    for claim in 0..num_claims {
+        let start = claim
+            .checked_mul(source_num_live_blocks)
+            .and_then(|block| block.checked_add(blocks.start))
+            .and_then(|block| block.checked_mul(planes_per_block))
+            .ok_or_else(|| AkitaError::InvalidSetup("witness T plane offset overflow".into()))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| AkitaError::InvalidSetup("witness T plane end overflow".into()))?;
+        let source = flat.get(start..end).ok_or(AkitaError::InvalidSize {
+            expected: end,
+            actual: flat.len(),
+        })?;
+        let destination = unit.t_coefficient_index(
+            D_A,
+            D_ROLE,
+            num_claims,
+            n_a,
+            depth_outer,
+            claim,
+            unit.global_block_start(),
+            0,
+            0,
+            0,
+            0,
+        )?;
+        out.write_coefficients(destination, source.as_flattened())?;
+    }
+    Ok(())
+}
+
+fn prepare_ring_switch_group<F: Field + CanonicalEncoding>(
+    lp: &CommittedGroupParams,
+    opening_batch: &OpeningClaimsLayout,
+    group_index: usize,
+    group: RingRelationGroupWitness<F>,
+) -> Result<PreparedRingSwitchGroup<F>, AkitaError> {
+    let group_lp = lp.group_params(opening_batch, group_index)?;
+    let group_dims = lp.group_role_dims(opening_batch, group_index)?;
+    if group.role_dims() != group_dims {
+        return Err(AkitaError::Internal(format!(
+            "ring-switch witness group {group_index} role dimensions differ from the level"
+        )));
+    }
+    dispatch_for_field!(
+        ProtocolDispatchSlot::Role(RingRole::Inner),
+        F,
+        group_dims.d_a(),
+        |D_G| group.ensure_role_dim::<D_G>(RingRole::Inner)
+    )?;
+    dispatch_for_field!(
+        ProtocolDispatchSlot::Role(RingRole::Opening),
+        F,
+        group_dims.d_d(),
+        |D_G| group.ensure_role_dim::<D_G>(RingRole::Opening)
+    )?;
+    let RingRelationGroupWitness {
+        fold,
+        e_hat,
+        folded_opening,
+        inner_relation,
+        ..
+    } = group;
+    let polynomial_count = opening_batch.group_layout(group_index)?.num_polynomials();
+    if inner_relation.ring_dimension() != group_dims.d_a() {
+        return Err(AkitaError::Internal(format!(
+            "inner-relation ring dimension mismatch: expected {}, actual {}",
+            group_dims.d_a(),
+            inner_relation.ring_dimension(),
+        )));
+    }
+    let inner_rows_by_polynomial = inner_relation.rows();
+    if inner_rows_by_polynomial.len() != polynomial_count {
+        return Err(AkitaError::InvalidSize {
+            expected: polynomial_count,
+            actual: inner_rows_by_polynomial.len(),
+        });
+    }
+    let expected_rings_per_polynomial = group_lp
+        .num_live_blocks()
+        .checked_mul(group_lp.a_rows_len())
+        .ok_or_else(|| AkitaError::Internal("commitment hint row count overflow".into()))?;
+    let expected_coefficients = polynomial_count
+        .checked_mul(expected_rings_per_polynomial)
+        .and_then(|count| count.checked_mul(group_dims.d_a()))
+        .ok_or_else(|| AkitaError::Internal("commitment hint coefficient count overflow".into()))?;
+    let build_t_hat = || {
+        dispatch_for_field!(
+            ProtocolDispatchSlot::Role(RingRole::Inner),
+            F,
+            group_dims.d_a(),
+            |D_G| {
+                dispatch_for_field!(
+                    ProtocolDispatchSlot::Role(RingRole::Outer),
+                    F,
+                    group_dims.d_b(),
+                    |D_B| {
+                        let mut blocks =
+                            Vec::with_capacity(polynomial_count * group_lp.num_live_blocks());
+                        for rows in inner_rows_by_polynomial {
+                            let typed_rows = rows.as_ring_slice::<D_G>().map_err(|_| {
+                                AkitaError::Internal(
+                                    "commitment hint row ring storage is invalid".into(),
+                                )
+                            })?;
+                            if typed_rows.len() != expected_rings_per_polynomial {
+                                return Err(AkitaError::Internal(format!(
+                                    "commitment hint row count mismatch: expected \
+                                     {expected_rings_per_polynomial}, actual {}",
+                                    typed_rows.len(),
+                                )));
+                            }
+                            blocks.extend(typed_rows.chunks_exact(group_lp.a_rows_len()));
+                        }
+                        decompose_commit_blocks_prover_into::<F, D_G, D_B>(
+                            &blocks,
+                            group_lp.num_digits_outer(),
+                            group_lp.log_basis_outer(),
+                        )
+                    }
+                )
+            }
+        )
+    };
+    let (t_hat, recomposed_inner_rows) = if polynomial_count == 1 {
+        let t_hat = build_t_hat()?;
+        let single_row = inner_relation.into_rows().pop().ok_or_else(|| {
+            AkitaError::Internal("prepared ring-switch group has no inner coefficient row".into())
+        })?;
+        (t_hat, single_row)
+    } else {
+        let (t_hat, recomposed) = cfg_join!(build_t_hat, || -> Result<RingVec<F>, AkitaError> {
+            let coeffs_per_poly = expected_rings_per_polynomial
+                .checked_mul(group_dims.d_a())
+                .ok_or_else(|| {
+                    AkitaError::Internal("commitment hint coefficient count overflow".into())
+                })?;
+            let mut inner_uninit = uninitialized_fold_output(expected_coefficients);
+            cfg_chunks_mut!(inner_uninit, coeffs_per_poly)
+                .zip(cfg_iter!(inner_rows_by_polynomial))
+                .try_for_each(|(dst, rows)| -> Result<(), AkitaError> {
+                    let src = rows.coeffs();
+                    if src.len() != dst.len() {
+                        return Err(AkitaError::InvalidSize {
+                            expected: dst.len(),
+                            actual: src.len(),
+                        });
+                    }
+                    for (slot, &val) in dst.iter_mut().zip(src) {
+                        let _ = slot.write(val);
+                    }
+                    Ok(())
+                })?;
+            // SAFETY: `cfg_chunks_mut!` covered all `expected_coefficients` entries
+            // and every chunk checked `src.len() == dst.len()` and wrote all slots.
+            let inner_coefficients = unsafe { assume_initialized_fold_output(inner_uninit) };
+            RingVec::from_coeffs_with_ring_dim(inner_coefficients, group_dims.d_a())
+        });
+        (t_hat?, recomposed?)
+    };
+    Ok(PreparedRingSwitchGroup {
+        params: group_lp,
+        role_dims: group_dims,
+        e_hat,
+        t_hat,
+        recomposed_inner_rows,
+        folded_opening,
+        fold,
+    })
 }
 
 /// Build the witness vector `w` from the ring-relation witness.
@@ -488,121 +702,22 @@ where
         ));
     }
     lp.validate_opening_batch(opening_batch)?;
-    let mut owned = Vec::with_capacity(groups.len());
-    for (group_index, group) in groups.into_iter().enumerate() {
-        let group_lp = lp.group_params(opening_batch, group_index)?;
-        let group_dims = lp.group_role_dims(opening_batch, group_index)?;
-        if group.role_dims() != group_dims {
-            return Err(AkitaError::Internal(format!(
-                "ring-switch witness group {group_index} role dimensions differ from the level"
-            )));
+    let owned = {
+        let _span = tracing::info_span!("ring_switch_prepare_groups").entered();
+        let indexed_groups: Vec<_> = groups.into_iter().enumerate().collect();
+        let prepare =
+            |(group_index, group)| prepare_ring_switch_group(lp, opening_batch, group_index, group);
+        if indexed_groups.len() <= 1 {
+            indexed_groups
+                .into_iter()
+                .map(prepare)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            cfg_into_iter!(indexed_groups)
+                .map(prepare)
+                .collect::<Result<Vec<_>, _>>()?
         }
-        dispatch_for_field!(
-            ProtocolDispatchSlot::Role(RingRole::Inner),
-            F,
-            group_dims.d_a(),
-            |D_G| group.ensure_role_dim::<D_G>(RingRole::Inner)
-        )?;
-        dispatch_for_field!(
-            ProtocolDispatchSlot::Role(RingRole::Opening),
-            F,
-            group_dims.d_d(),
-            |D_G| group.ensure_role_dim::<D_G>(RingRole::Opening)
-        )?;
-        let RingRelationGroupWitness {
-            fold,
-            e_hat,
-            folded_opening,
-            inner_relation,
-            ..
-        } = group;
-        let polynomial_count = opening_batch.group_layout(group_index)?.num_polynomials();
-        if inner_relation.ring_dimension() != group_dims.d_a() {
-            return Err(AkitaError::Internal(format!(
-                "inner-relation ring dimension mismatch: expected {}, actual {}",
-                group_dims.d_a(),
-                inner_relation.ring_dimension(),
-            )));
-        }
-        let inner_rows_by_polynomial = inner_relation.rows();
-        if inner_rows_by_polynomial.len() != polynomial_count {
-            return Err(AkitaError::InvalidSize {
-                expected: polynomial_count,
-                actual: inner_rows_by_polynomial.len(),
-            });
-        }
-        let expected_rings_per_polynomial = group_lp
-            .num_live_blocks()
-            .checked_mul(group_lp.a_rows_len())
-            .ok_or_else(|| AkitaError::Internal("commitment hint row count overflow".into()))?;
-        let t_hat = dispatch_for_field!(
-            ProtocolDispatchSlot::Role(RingRole::Inner),
-            F,
-            group_dims.d_a(),
-            |D_G| {
-                dispatch_for_field!(
-                    ProtocolDispatchSlot::Role(RingRole::Outer),
-                    F,
-                    group_dims.d_b(),
-                    |D_B| {
-                        let mut blocks =
-                            Vec::with_capacity(polynomial_count * group_lp.num_live_blocks());
-                        for rows in inner_rows_by_polynomial {
-                            let typed_rows = rows.as_ring_slice::<D_G>().map_err(|_| {
-                                AkitaError::Internal(
-                                    "commitment hint row ring storage is invalid".into(),
-                                )
-                            })?;
-                            if typed_rows.len() != expected_rings_per_polynomial {
-                                return Err(AkitaError::Internal(format!(
-                                    "commitment hint row count mismatch: expected \
-                                     {expected_rings_per_polynomial}, actual {}",
-                                    typed_rows.len(),
-                                )));
-                            }
-                            blocks.extend(typed_rows.chunks_exact(group_lp.a_rows_len()));
-                        }
-                        decompose_commit_blocks_into::<F, D_G, D_B>(
-                            &blocks,
-                            group_lp.num_digits_outer(),
-                            group_lp.log_basis_outer(),
-                        )
-                    }
-                )
-            }
-        )?;
-        let expected_coefficients = polynomial_count
-            .checked_mul(expected_rings_per_polynomial)
-            .and_then(|count| count.checked_mul(group_dims.d_a()))
-            .ok_or_else(|| {
-                AkitaError::Internal("commitment hint coefficient count overflow".into())
-            })?;
-        let mut inner_rows = inner_rows_by_polynomial.iter();
-        let mut inner_coefficients = inner_rows
-            .next()
-            .ok_or_else(|| {
-                AkitaError::Internal(
-                    "prepared ring-switch group has no inner coefficient row".into(),
-                )
-            })?
-            .coeffs()
-            .to_vec();
-        inner_coefficients.reserve(expected_coefficients - inner_coefficients.len());
-        for rows in inner_rows {
-            inner_coefficients.extend_from_slice(rows.coeffs());
-        }
-        let recomposed_inner_rows =
-            RingVec::from_coeffs_with_ring_dim(inner_coefficients, group_dims.d_a())?;
-        owned.push(PreparedRingSwitchGroup {
-            params: group_lp,
-            role_dims: group_dims,
-            e_hat,
-            t_hat,
-            recomposed_inner_rows,
-            folded_opening,
-            fold,
-        });
-    }
+    };
     validate_chunked_witness_cfg(lp)?;
     for group_index in 0..opening_batch.num_groups() {
         let group_dims = lp.group_role_dims(opening_batch, group_index)?;
@@ -620,36 +735,6 @@ where
     }
     let witness_layout = instance.segment_layout(lp, None)?;
 
-    // Relation quotient `r`: each group owns a native consistency/A/B
-    // block, while the level owns the shared D tail. One trailing witness
-    // segment carries all quotient rows in canonical relation order.
-    let tail = match (lp.ring_relation_mode, d_quotients) {
-        (
-            akita_params::RingRelationMode::QuotientLift,
-            RelationDQuotientWitness::QuotientLift(d_quotients),
-        ) => PreparedWitnessTail::QuotientLift(compute_multi_group_relation_quotient::<F, O, B>(
-            opening_ctx,
-            ring_switch_ctx,
-            lp,
-            opening_batch,
-            &owned,
-            instance.group_openings(),
-            instance.extension_degree(),
-            &d_quotients,
-            instance.rhs(),
-            compression.as_ref(),
-        )?),
-        (
-            akita_params::RingRelationMode::ReducedEvaluation,
-            RelationDQuotientWitness::ReducedEvaluation,
-        ) => PreparedWitnessTail::ReducedEvaluation,
-        _ => {
-            return Err(AkitaError::Internal(
-                "prepared witness tail family differs from the ring relation mode".into(),
-            ))
-        }
-    };
-
     // Every segment of the generated witness is balanced, but grouped roots
     // may mix decomposition bases. Z and the quotient tail use the opening
     // basis, E uses the opening basis, and T uses the outer basis. The inner
@@ -660,27 +745,62 @@ where
     let packed_width = u8::try_from(known_balanced_log_basis).map_err(|_| {
         AkitaError::Internal("recursive witness basis does not fit i8 storage".into())
     })?;
-    let mut out = {
-        let _span = tracing::info_span!("ring_switch_allocate_output").entered();
-        CpuRecursiveWitnessBuilder::new(witness_layout.live_coeff_len(), packed_width)?
-    };
-    for unit in witness_layout.units() {
-        let group_index = unit.group_index();
-        let _span = tracing::info_span!(
-            "ring_switch_emit_witness_unit",
-            group_index,
-            chunk_index = unit.chunk_index()
-        )
-        .entered();
-        let group_layout = opening_batch.group_layout(group_index)?;
-        build_witness_unit::<F>(
-            &mut out,
-            unit,
-            &owned[group_index],
-            group_layout.num_polynomials(),
-            witness_layout.num_chunks_for_group(group_index),
-        )?;
-    }
+
+    // Relation quotient `r` and the non-tail `[Z | E | T]` witness units read
+    // immutable prepared groups and write disjoint outputs, so they overlap
+    // until tail emission. Keep quotient computation on the left branch so
+    // calling-thread counters used in unit tests stay on the caller's thread.
+    let (tail, out) = cfg_join!(
+        || match (lp.ring_relation_mode, d_quotients) {
+            (
+                RingRelationMode::QuotientLift,
+                RelationDQuotientWitness::QuotientLift(d_quotients),
+            ) => compute_multi_group_relation_quotient::<F, O, B>(
+                opening_ctx,
+                ring_switch_ctx,
+                lp,
+                opening_batch,
+                &owned,
+                instance.group_openings(),
+                instance.extension_degree(),
+                &d_quotients,
+                instance.rhs(),
+                compression.as_ref(),
+            )
+            .map(PreparedWitnessTail::QuotientLift),
+            (RingRelationMode::ReducedEvaluation, RelationDQuotientWitness::ReducedEvaluation) =>
+                Ok(PreparedWitnessTail::ReducedEvaluation),
+            _ => Err(AkitaError::Internal(
+                "prepared witness tail family differs from the ring relation mode".into(),
+            )),
+        },
+        || -> Result<CpuRecursiveWitnessBuilder, AkitaError> {
+            let mut out = {
+                let _span = tracing::info_span!("ring_switch_allocate_output").entered();
+                CpuRecursiveWitnessBuilder::new(witness_layout.live_coeff_len(), packed_width)?
+            };
+            for unit in witness_layout.units() {
+                let group_index = unit.group_index();
+                let _span = tracing::info_span!(
+                    "ring_switch_emit_witness_unit",
+                    group_index,
+                    chunk_index = unit.chunk_index()
+                )
+                .entered();
+                let group_layout = opening_batch.group_layout(group_index)?;
+                build_witness_unit::<F>(
+                    &mut out,
+                    unit,
+                    &owned[group_index],
+                    group_layout.num_polynomials(),
+                    witness_layout.num_chunks_for_group(group_index),
+                )?;
+            }
+            Ok(out)
+        }
+    );
+    let tail = tail?;
+    let mut out = out?;
     {
         let _span = tracing::info_span!("ring_switch_emit_tail").entered();
         match tail {
@@ -726,20 +846,89 @@ pub(crate) fn balanced_decompose_centered_i32_i8_into<const D: usize>(
         "log_basis must be in 1..=8 for i8 output"
     );
 
-    // An `i32` input stays within `i64` at every step: each carry is at most
-    // the previous one in magnitude.
-    let half_b = 1i64 << (log_basis - 1);
+    #[cfg(target_arch = "aarch64")]
+    if D.is_multiple_of(16) {
+        // SAFETY: `D` is a multiple of 16 and `log_basis` is in `1..=8`.
+        unsafe {
+            balanced_decompose_centered_i32_i8_neon::<D>(centered, out, log_basis);
+        }
+        return;
+    }
+
+    // For `c = q * b + d` with `q = c >> log_basis` and `d = c & (b - 1)`,
+    // `balanced = d - (if d >= half_b { b } else { 0 })` and the next carry is
+    // `q + (d >= half_b) as i32`, which never overflows `i32` for `log_basis >= 1`.
+    let half_b = 1i32 << (log_basis - 1);
     let b = half_b << 1;
     let mask = b - 1;
 
-    let mut carry = centered.map(i64::from);
+    let mut carry = *centered;
     for plane in out.iter_mut() {
         for (digit, c) in plane.iter_mut().zip(&mut carry) {
             let d = *c & mask;
-            let balanced = if d >= half_b { d - b } else { d };
-            *c = (*c - balanced) >> log_basis;
+            let wrap = d >= half_b;
+            let balanced = if wrap { d - b } else { d };
+            *c = (*c >> log_basis) + i32::from(wrap);
             *digit = balanced as i8;
         }
+    }
+}
+
+/// # Safety
+/// Requires NEON; `D` must be a multiple of 16 and `1 <= log_basis <= 8`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn balanced_decompose_centered_i32_i8_neon<const D: usize>(
+    centered: &[i32; D],
+    out: &mut [[i8; D]],
+    log_basis: u32,
+) {
+    use std::arch::aarch64::*;
+
+    if out.is_empty() {
+        return;
+    }
+
+    let half_b = 1i32 << (log_basis - 1);
+    let b = half_b << 1;
+    let mask_v = vdupq_n_s32(b - 1);
+    let half_v = vdupq_n_s32(half_b);
+    let b_v = vdupq_n_s32(b);
+    let neg_shift_v = vdupq_n_s32(-(log_basis as i32));
+
+    let step = |c: int32x4_t| -> (int32x4_t, int32x4_t) {
+        let d = vandq_s32(c, mask_v);
+        let ge = vreinterpretq_s32_u32(vcgeq_s32(d, half_v));
+        let balanced = vsubq_s32(d, vandq_s32(ge, b_v));
+        // `ge` is -1 where `d >= half_b`, so subtracting it adds 1.
+        let next = vsubq_s32(vshlq_s32(c, neg_shift_v), ge);
+        (balanced, next)
+    };
+
+    let mut idx = 0usize;
+    while idx < D {
+        let mut c0 = vld1q_s32(centered.as_ptr().add(idx));
+        let mut c1 = vld1q_s32(centered.as_ptr().add(idx + 4));
+        let mut c2 = vld1q_s32(centered.as_ptr().add(idx + 8));
+        let mut c3 = vld1q_s32(centered.as_ptr().add(idx + 12));
+
+        for plane in out.iter_mut() {
+            let (d0, n0) = step(c0);
+            let (d1, n1) = step(c1);
+            let (d2, n2) = step(c2);
+            let (d3, n3) = step(c3);
+            c0 = n0;
+            c1 = n1;
+            c2 = n2;
+            c3 = n3;
+
+            let lo16 = vcombine_s16(vqmovn_s32(d0), vqmovn_s32(d1));
+            let hi16 = vcombine_s16(vqmovn_s32(d2), vqmovn_s32(d3));
+            let packed8 = vcombine_s8(vqmovn_s16(lo16), vqmovn_s16(hi16));
+            vst1q_s8(plane.as_mut_ptr().add(idx), packed8);
+        }
+
+        idx += 16;
     }
 }
 

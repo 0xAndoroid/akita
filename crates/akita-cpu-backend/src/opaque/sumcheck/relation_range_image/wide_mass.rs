@@ -7,6 +7,8 @@
 //! all of them.
 
 use jolt_field::{Field, Unreduced, Zero};
+#[cfg(target_arch = "aarch64")]
+use neon::TILE;
 
 /// Largest digit basis the scan serves.
 const DEFAULT_MAX_DIGIT_BASIS: usize = 16;
@@ -73,7 +75,7 @@ impl<E: Field + Unreduced, const MAX_DIGIT_BASIS: usize> WideMass<E, MAX_DIGIT_B
         let block_len = self.block_len;
         let slots = block * block_len..(block + 1) * block_len;
         #[cfg(target_arch = "aarch64")]
-        let use_neon = self.half < 8 && block_len.is_multiple_of(neon::TILE);
+        let use_neon = self.half <= 128 && block_len.is_multiple_of(TILE);
         #[cfg(all(test, target_arch = "aarch64"))]
         let use_neon = use_neon && !self.force_portable;
         #[cfg(target_arch = "aarch64")]
@@ -191,7 +193,7 @@ mod neon {
     ) {
         let row_len = masses.len();
         debug_assert!(row_len.is_multiple_of(TILE));
-        debug_assert!(half < 8);
+        debug_assert!(half <= 128);
         let mut limbs = [[0u16; 8]; ROW_BATCH];
         let mut offsets = [0usize; ROW_BATCH];
         for batch in rows.chunks(ROW_BATCH) {
@@ -339,7 +341,7 @@ mod tests {
         use rand::{rngs::StdRng, Rng, SeedableRng};
         type E = Prime128Offset275;
         let mut rng = StdRng::seed_from_u64(0x5749_4445);
-        for b in [4, 8] {
+        for b in [4, 8, 16] {
             for block_count in [1, 3] {
                 // Four slots exercise scale_wide on ARM; eight and sixteen
                 // exercise the tiled NEON kernel against digit multiples.

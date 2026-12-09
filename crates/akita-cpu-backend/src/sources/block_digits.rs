@@ -1,6 +1,8 @@
 //! Storage access for digit-based commitment and folding kernels.
 
 use crate::sources::packed_digits::PackedSignedDigitView;
+#[cfg(target_arch = "aarch64")]
+use crate::sources::poly_helpers::PreparedNarrowTerms;
 use crate::sources::poly_helpers::{
     I8DigitSpan, SignedDigitBasis, ValidatedSparseChallenge, WidePlan, WindowedChallenge,
 };
@@ -22,6 +24,11 @@ pub(crate) struct DigitShape {
 
 pub(crate) trait RingValues<F: Field, const D: usize> {
     fn coeff(&self, k: usize) -> F;
+
+    /// The coefficient as a small integer, for sources that store digits.
+    fn small_coeff(&self, _k: usize) -> Option<i16> {
+        None
+    }
 }
 
 impl<F: Field, const D: usize> RingValues<F, D> for &[F; D] {
@@ -34,11 +41,19 @@ impl<F: Field, const D: usize> RingValues<F, D> for [i8; D] {
     fn coeff(&self, k: usize) -> F {
         F::from_i8(self[k])
     }
+
+    fn small_coeff(&self, k: usize) -> Option<i16> {
+        Some(i16::from(self[k]))
+    }
 }
 
 impl<F: Field, const D: usize> RingValues<F, D> for [i16; D] {
     fn coeff(&self, k: usize) -> F {
         F::from_i16(self[k])
+    }
+
+    fn small_coeff(&self, k: usize) -> Option<i16> {
+        Some(self[k])
     }
 }
 
@@ -546,6 +561,7 @@ pub(crate) trait DigitPlaneSet<const D: usize> {
         acc: &mut [[i16; D]],
         challenge: &SparseChallenge,
         windowed: Option<&WindowedChallenge>,
+        #[cfg(target_arch = "aarch64")] prepared: Option<&PreparedNarrowTerms<D>>,
     );
     fn accumulate_chunked_narrow(
         self,
@@ -553,5 +569,6 @@ pub(crate) trait DigitPlaneSet<const D: usize> {
         wide: &mut [[i32; D]],
         challenge: &SparseChallenge,
         term_ranges: &[Range<usize>],
+        #[cfg(target_arch = "aarch64")] prepared: Option<&PreparedNarrowTerms<D>>,
     );
 }

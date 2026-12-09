@@ -1,4 +1,5 @@
 use super::*;
+use crate::opaque::decompose_fold::CenteredStorage;
 
 mod rotations;
 
@@ -130,7 +131,7 @@ fn accumulate_indices<F, I, const D: usize>(
     sources: &[DecomposeSource<'_, F, I>],
     challenges: &[SparseChallenge],
     num_positions_per_block: usize,
-) -> Result<Vec<[i32; D]>, AkitaError>
+) -> Result<CenteredStorage, AkitaError>
 where
     F: Field,
     I: OneHotIndex,
@@ -156,8 +157,8 @@ where
         position_chunk,
     )
     .entered();
-    let mut compressed = vec![[0i32; D]; num_positions_per_block];
-    cfg_chunks_mut!(&mut compressed, position_chunk)
+    let mut compressed = CenteredStorage::zeroed_rows::<D>(num_positions_per_block);
+    cfg_chunks_mut!(compressed.as_rows_mut::<D>(), position_chunk)
         .enumerate()
         .for_each(|(position_task, dst)| {
             let position_start = position_task * position_chunk;
@@ -190,7 +191,7 @@ fn accumulate_indices_chunked<F, I, const D: usize>(
     challenges: &[SparseChallenge],
     chunk_ranges: &[std::ops::Range<usize>],
     num_positions_per_block: usize,
-) -> Result<Vec<Vec<[i32; D]>>, AkitaError>
+) -> Result<Vec<CenteredStorage>, AkitaError>
 where
     F: Field,
     I: OneHotIndex,
@@ -223,11 +224,13 @@ where
         position_chunk,
     )
     .entered();
-    let mut chunks = vec![vec![[0i32; D]; num_positions_per_block]; num_chunks];
+    let mut chunks: Vec<_> = (0..num_chunks)
+        .map(|_| CenteredStorage::zeroed_rows::<D>(num_positions_per_block))
+        .collect();
     cfg_iter_mut!(&mut chunks)
         .enumerate()
         .for_each(|(chunk_index, buffer)| {
-            cfg_chunks_mut!(buffer, position_chunk)
+            cfg_chunks_mut!(buffer.as_rows_mut::<D>(), position_chunk)
                 .enumerate()
                 .for_each(|(position_task, dst)| {
                     let position_start = position_task * position_chunk;
@@ -260,32 +263,32 @@ where
 }
 
 fn expand_onehot_accum<const D: usize>(
-    compressed: Vec<[i32; D]>,
+    compressed: CenteredStorage,
     num_digits: usize,
-) -> Vec<[i32; D]> {
+) -> CenteredStorage {
     if num_digits == 1 {
         return compressed;
     }
 
-    let mut expanded = Vec::with_capacity(compressed.len().saturating_mul(num_digits));
-    for coeffs in compressed {
-        expanded.push(coeffs);
-        for _ in 1..num_digits {
-            expanded.push([0i32; D]);
-        }
+    let (src_rows, _) = compressed.as_slice().as_chunks::<D>();
+    let mut expanded = CenteredStorage::zeroed_rows::<D>(src_rows.len().saturating_mul(num_digits));
+    let dst_rows = expanded.as_rows_mut::<D>();
+    for (idx, coeffs) in src_rows.iter().enumerate() {
+        dst_rows[idx * num_digits] = *coeffs;
     }
     expanded
 }
 
 pub(super) fn finish_decompose_fold<const D: usize>(
-    compressed_accum: Vec<[i32; D]>,
+    compressed_accum: CenteredStorage,
     num_digits: usize,
 ) -> DecomposeFoldWitness {
     let coeff_accum = {
         let _span = tracing::info_span!("onehot_expand_accum").entered();
-        expand_onehot_accum(compressed_accum, num_digits)
+        expand_onehot_accum::<D>(compressed_accum, num_digits)
     };
-    DecomposeFoldWitness::from_centered_rows(coeff_accum)
+    DecomposeFoldWitness::from_centered_storage::<D>(coeff_accum)
+        .expect("onehot accumulator length is a multiple of D")
 }
 
 impl<F: Field, I: OneHotIndex> OneHotPoly<F, I> {
@@ -359,7 +362,7 @@ impl<F: Field, I: OneHotIndex> OneHotPoly<F, I> {
             num_positions_per_block,
         )?;
         Ok(cfg_into_iter!(accumulators)
-            .map(|accumulator| finish_decompose_fold(accumulator, num_digits))
+            .map(|accumulator| finish_decompose_fold::<D>(accumulator, num_digits))
             .collect())
     }
 
@@ -384,6 +387,6 @@ impl<F: Field, I: OneHotIndex> OneHotPoly<F, I> {
         )?;
         let compressed =
             accumulate_indices::<F, I, D>(&sources, challenges, num_positions_per_block)?;
-        Ok(finish_decompose_fold(compressed, num_digits))
+        Ok(finish_decompose_fold::<D>(compressed, num_digits))
     }
 }

@@ -109,3 +109,48 @@ fn i8_kernels_reject_crt_parameters_too_small_for_the_field() {
         "cyclic i8 CRT capacity cannot fit a single term",
     );
 }
+
+#[test]
+fn cyclic_prover_route_matches_base_and_parallel_bound_scan_agrees() {
+    use crate::kernels::linear::common::{
+        digit_rows_within_digit_bound, digit_rows_within_digit_bound_parallel,
+    };
+    use crate::kernels::linear::mat_vec_mul_ntt_single_i8_cyclic_prover;
+    use akita_error::AkitaError;
+
+    type F = Fp64<4294967197>;
+    const D: usize = 64;
+    let rows = vec![CyclotomicRing::<F, D>::one(); 4];
+    let flat = FlatMatrix::from_ring_slice(&rows);
+    let slot = prepare_both_transforms(flat.ring_view::<D>(1, 4).expect("valid matrix"))
+        .expect("Q32 dispatch should support this field and ring dimension");
+    let valid: Vec<[i8; D]> = (0..4)
+        .map(|i| std::array::from_fn(|j| ((i + j) % 5) as i8 - 2))
+        .collect();
+    let base = mat_vec_mul_ntt_single_i8_cyclic::<F, D>(&slot, 1, 4, &valid, 3).unwrap();
+    let prover = mat_vec_mul_ntt_single_i8_cyclic_prover::<F, D>(&slot, 1, 4, &valid, 3).unwrap();
+    assert_eq!(prover, base);
+
+    let mut bad = valid;
+    bad[2][7] = 4;
+    assert!(matches!(
+        mat_vec_mul_ntt_single_i8_cyclic_prover::<F, D>(&slot, 1, 4, &bad, 3),
+        Err(AkitaError::InvalidInput(_))
+    ));
+
+    // Cross the parallel bound-scan threshold (2 * 2^20 = 2^21 bytes = 32768 rows of D=64).
+    let mut big = vec![[3i8; D]; 33_000];
+    assert!(digit_rows_within_digit_bound::<D>(&big, big.len(), 4));
+    assert!(digit_rows_within_digit_bound_parallel::<D>(
+        &big,
+        big.len(),
+        4
+    ));
+    big[32_999][D - 1] = 4;
+    assert!(!digit_rows_within_digit_bound::<D>(&big, big.len(), 4));
+    assert!(!digit_rows_within_digit_bound_parallel::<D>(
+        &big,
+        big.len(),
+        4
+    ));
+}

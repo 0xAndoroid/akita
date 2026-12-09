@@ -118,13 +118,26 @@ impl<F: Field> RelationQuotientRow<F> {
     }
 }
 
+pub(crate) enum FoldARows<F: Field> {
+    Cyclic(Vec<RelationQuotientRow<F>>),
+    Quotients(Vec<RelationQuotientRow<F>>),
+}
+
+impl<F: Field> FoldARows<F> {
+    pub(crate) fn rows(&self) -> &[RelationQuotientRow<F>] {
+        match self {
+            Self::Cyclic(rows) | Self::Quotients(rows) => rows,
+        }
+    }
+}
+
 /// Opening-family-typed private output derived from an opaque accepted fold.
 pub(crate) enum FoldRelationOutput<F: Field> {
     EvaluationTrace {
-        a_quotients: Vec<RelationQuotientRow<F>>,
+        a_rows: FoldARows<F>,
         z_consistency_high_half: RelationQuotientRow<F>,
     },
     SubringCoefficientPacking {
-        a_quotients: Vec<RelationQuotientRow<F>>,
+        a_rows: FoldARows<F>,
     },
 }

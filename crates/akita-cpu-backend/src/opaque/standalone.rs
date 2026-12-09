@@ -4,6 +4,7 @@ pub use super::recursive::opening::{
 };
 pub use super::recursive::{DigitRangeProver, LowBasisRangeCheckProver};
 use crate::opaque::RootOpeningSource;
+use akita_types::FpExtEncoding;
 use jolt_field::{CanonicalEncoding, ExtField, Field, MulBaseUnreduced};
 
 /// Opaque recursive-witness input for standalone benchmarks.
@@ -42,7 +43,7 @@ pub fn recursive_witness_coefficient_packing_partials<F, E, const D: usize>(
 ) -> Result<(), akita_error::AkitaError>
 where
     F: Field + CanonicalEncoding,
-    E: ExtField<F> + MulBaseUnreduced<F> + akita_types::FpExtEncoding<F>,
+    E: ExtField<F> + MulBaseUnreduced<F> + FpExtEncoding<F> + 'static,
 {
     let weights = crate::arithmetic::coefficient_packing::FusedPackingWeights::new(tables)?;
     std::hint::black_box(
@@ -60,7 +61,7 @@ pub fn dense_coefficient_packing<F, E, const D: usize>(
 ) -> Result<(), akita_error::AkitaError>
 where
     F: Field + CanonicalEncoding,
-    E: ExtField<F> + MulBaseUnreduced<F> + akita_types::FpExtEncoding<F>,
+    E: ExtField<F> + MulBaseUnreduced<F> + FpExtEncoding<F> + 'static,
 {
     let refs = [poly];
     let batch = <crate::DensePoly<F> as RootOpeningSource<F, D>>::opening_batch(&refs)?;
@@ -77,7 +78,7 @@ pub fn onehot_coefficient_packing<F, E, const D: usize>(
 ) -> Result<(), akita_error::AkitaError>
 where
     F: Field + CanonicalEncoding,
-    E: ExtField<F> + akita_types::FpExtEncoding<F>,
+    E: ExtField<F> + FpExtEncoding<F>,
 {
     let refs = [poly];
     let batch = <crate::OneHotPoly<F, u8> as RootOpeningSource<F, D>>::opening_batch(&refs)?;

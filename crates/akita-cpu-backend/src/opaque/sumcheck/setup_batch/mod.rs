@@ -3,6 +3,7 @@ use super::stage3::product_table::{
     contract_setup_coefficients, CoefficientTerm, SetupProductSource, SetupProductSumcheck,
     SetupProductWeights,
 };
+use crate::arithmetic::PinnedSetupMatrix;
 use crate::opaque::CpuBackend;
 use akita_error::{checked, AkitaError};
 use akita_prover::backend::{SetupBatchBackend, SetupBatchKernel};
@@ -37,8 +38,8 @@ impl<E: Field> CpuPreparedSetupQuery<E> {
 
 impl<F, E> SetupBatchBackend<F, E> for CpuBackend<F, E>
 where
-    F: Field + CanonicalEncoding,
-    E: FpExtEncoding<F> + ExtField<F> + Ring + MulBaseUnreduced<F>,
+    F: Field + CanonicalEncoding + 'static,
+    E: FpExtEncoding<F> + ExtField<F> + Ring + MulBaseUnreduced<F> + 'static,
 {
     type PreparedQuery = CpuPreparedSetupQuery<E>;
     type BatchKernel = SetupProductSumcheck<F, E>;
@@ -63,10 +64,13 @@ where
         mut prepared: Vec<Self::PreparedQuery>,
         coefficients: &[E],
     ) -> Result<Self::BatchKernel, AkitaError> {
-        let setup = Arc::clone(&self.prepared()?.expanded);
+        // Scope the Metal setup pin to this Stage-3 batch so it drops immediately after.
+        let pinned_setup = Arc::new(PinnedSetupMatrix::new(Arc::clone(
+            &self.prepared()?.expanded,
+        )));
         statement
             .polynomial()
-            .validate_materialized::<F, E>(&setup)?;
+            .validate_materialized::<F, E>(&pinned_setup.expanded)?;
         if prepared.len() != statement.claims().len() || coefficients.len() != prepared.len() {
             return Err(AkitaError::InvalidInput(
                 "setup preparation count mismatch".into(),
@@ -105,7 +109,7 @@ where
             weights.push(query.weights);
         }
         let kernel = SetupProductSumcheck::from_prepared(
-            SetupProductSource::Expanded(setup),
+            SetupProductSource::Expanded(pinned_setup),
             statement.polynomial().field_len() / statement.coefficient_len(),
             statement.coefficient_len(),
             terms,
@@ -191,8 +195,8 @@ where
 
 impl<F, E> SetupBatchKernel<E> for SetupProductSumcheck<F, E>
 where
-    F: Field + CanonicalEncoding,
-    E: FpExtEncoding<F> + ExtField<F> + Ring + MulBaseUnreduced<F>,
+    F: Field + CanonicalEncoding + 'static,
+    E: FpExtEncoding<F> + ExtField<F> + Ring + MulBaseUnreduced<F> + 'static,
 {
     fn setup_evaluation(&self) -> Result<E, AkitaError> {
         self.folded_table_value()

@@ -5,7 +5,10 @@ use crate::commitment::{
     OneHotIndexWidth, PolynomialRepresentation, PolynomialType, ResolvedCommitSource, SignedBlocks,
     SignedValues, UnitPositionSlice,
 };
-use crate::kernels::linear::{mat_vec_mul_ntt_blocks_i8, I8CommitPolicy};
+use crate::kernels::linear::{
+    digit_mat_vec_prefix_field_device, mat_vec_mul_ntt_blocks_i8, mat_vec_mul_packed_digits_shared,
+    I8CommitPolicy, PackedDigitsMatVec, SharedSplit, DIGIT_MAT_VEC_FIELD_DEVICE,
+};
 use crate::opaque::CommitInnerPlan;
 use crate::opaque::{commit_onehot_sources, OneHotSource};
 use crate::sources::block_digits::{
@@ -398,6 +401,74 @@ impl<F: Field, E> CpuBackend<F, E> {
             let policy = I8CommitPolicy::Recursive {
                 raw: !digits.bounds().fits_balanced_log_basis(log_basis_inner),
             };
+            let _span = tracing::info_span!(
+                "recursive_witness_commit_rows",
+                ring_d = D,
+                n_rows,
+                row_width,
+                blocks = num_live_blocks,
+                raw = matches!(policy, I8CommitPolicy::Recursive { raw: true }),
+                i8_kernel = signed_digit_kernel == SignedDigitKernel::I8,
+            )
+            .entered();
+            if signed_digit_kernel == SignedDigitKernel::I8
+                && matches!(policy, I8CommitPolicy::Recursive { raw: false })
+            {
+                let live_columns: usize = block_ranges
+                    .iter()
+                    .map(|block| block.len().min(row_width))
+                    .sum();
+                let (split, allow_build) = if D == 64 {
+                    (
+                        SharedSplit {
+                            min_columns: 1 << 13,
+                        },
+                        live_columns >= SharedSplit::RECURSIVE_WITNESS.min_columns,
+                    )
+                } else {
+                    (SharedSplit::RECURSIVE_WITNESS, true)
+                };
+                let shared = prepared.with_shared_ntt::<D, _>(
+                    NttCacheKey::from_matrix_shape(
+                        D,
+                        n_rows,
+                        row_width,
+                        NttTransformDomain::Negacyclic,
+                    )?,
+                    |ntt| {
+                        let req = PackedDigitsMatVec {
+                            num_rows: n_rows,
+                            num_cols: row_width,
+                            source: &source,
+                            blocks: &block_ranges,
+                            shape,
+                            split,
+                        };
+                        mat_vec_mul_packed_digits_shared::<F, D>(ntt, &req, || {
+                            let Some(&factory) = DIGIT_MAT_VEC_FIELD_DEVICE.get() else {
+                                return Ok(None);
+                            };
+                            let elements = n_rows * row_width;
+                            let build = || {
+                                digit_mat_vec_prefix_field_device::<F, D>(
+                                    prepared.expanded.as_ref(),
+                                    elements,
+                                    factory,
+                                )
+                            };
+                            prepared.digit_mat_vec_device(
+                                D,
+                                elements,
+                                (allow_build && elements * D <= MAX_IN_PROOF_DEVICE_COEFFICIENTS)
+                                    .then_some(&build),
+                            )
+                        })
+                    },
+                )?;
+                if let Some(rows) = shared {
+                    return Ok(rows);
+                }
+            }
             self.commit_rows(
                 prepared,
                 n_rows,
@@ -428,6 +499,11 @@ impl<F: Field, E> CpuBackend<F, E> {
         }
     }
 }
+
+/// Maximum matrix coefficients for lazy in-proof digit mat-vec device
+/// construction; larger setups rely on prewarmed device matrices to avoid
+/// reducing the full matrix modulo every CRT prime on the proof path.
+const MAX_IN_PROOF_DEVICE_COEFFICIENTS: usize = 1 << 22;
 
 fn dense_i8_exact_ifma52_preferred<F: Field + CanonicalEncoding, const D: usize>(
     row_width: usize,

@@ -1,4 +1,5 @@
 use crate::arithmetic::backend::ComputeBackendSetup;
+use crate::kernels::linear::MultiSliceBPlan;
 use crate::opaque::operation_plans::{
     FoldProbeOutcome, RingSwitchRelationPlan, SubringCoefficientPackingPartials,
     SubringCoefficientPackingPlan, ValidatedFoldProbePlan, ValidatedTerminalFoldProbePlan,
@@ -6,6 +7,7 @@ use crate::opaque::operation_plans::{
 };
 use crate::opaque::plans::RingSwitchRelationRows;
 
+use akita_algebra::CyclotomicRing;
 use akita_error::AkitaError;
 
 use jolt_field::{CanonicalEncoding, ExtField, Field};
@@ -23,6 +25,15 @@ where
         source: S,
         plan: RingSwitchRelationPlan,
     ) -> Result<RingSwitchRelationRows<F, D>, AkitaError>;
+
+    /// Batched multi-slice cyclic B rows from the flat `t_hat` digit planes.
+    fn relation_b_multi_slice_cyclic_rows(
+        &self,
+        prepared: &Self::PreparedSetup,
+        t_hat_planes: &[[i8; D]],
+        t_hat_backing_bytes: Option<usize>,
+        plan: &MultiSliceBPlan<'_>,
+    ) -> Result<Vec<CyclotomicRing<F, D>>, AkitaError>;
 }
 
 /// Backend-owned fold computation and admission over one validated plan.

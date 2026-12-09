@@ -2,7 +2,7 @@
 
 use super::class_indexed_state::ClassIndexedTableState;
 use super::compact_digit_source::CompactDigitSource;
-use super::exact_prefix::ExactPrefixLayout;
+use super::exact_prefix::{ExactPrefixLayout, ExactPrefixTable, SplitEqualitySuffixMass};
 #[cfg(test)]
 use super::range_class_tables::product_coefficients;
 use super::range_class_tables::{
@@ -102,7 +102,6 @@ fn accumulate_parent_values<E: Field, const VALUES: usize>(
 }
 
 /// Batched product of one pair at `X = 1` and infinity, for arity-two parents.
-#[cfg(not(debug_assertions))]
 #[inline(always)]
 fn arity_two_product_values<E: Field, const LANES: usize>(
     left: [E; LANES],
@@ -158,7 +157,6 @@ fn half_product_values<E: Field>(left: [E; 2], right: [E; 2]) -> [E; 5] {
 /// Each parent splits into two quadratic half-products. The two halves cost
 /// six multiplications and the four combined values cost four more.
 #[inline(always)]
-#[cfg(not(debug_assertions))]
 fn arity_four_product_values<E: Field, const LANES: usize>(
     left: [E; LANES],
     right: [E; LANES],
@@ -216,6 +214,56 @@ impl<E: Field + Ring> RoundInterpolation<E> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CachedProductValues<E> {
+    ArityTwo([E; 2]),
+    ArityFour([E; 4]),
+}
+
+#[inline(always)]
+fn arity_two_coefficients<E: Field>(
+    constant: E,
+    at_one: E,
+    leading: E,
+) -> [E; MAX_TREE_STAGE_Q_DEGREE + 1] {
+    [
+        constant,
+        at_one - constant - leading,
+        leading,
+        E::zero(),
+        E::zero(),
+    ]
+}
+
+#[inline(always)]
+fn arity_four_coefficients<E: Field + Ring>(
+    constant: E,
+    at_one: E,
+    leading: E,
+    at_minus_one: E,
+    at_two: E,
+    interpolation: RoundInterpolation<E>,
+) -> [E; MAX_TREE_STAGE_Q_DEGREE + 1] {
+    let known = constant + leading;
+    // `odd_plus` is q1 + q2 + q3 and `odd_minus` is -q1 + q2 - q3.
+    let odd_plus = at_one - known;
+    let odd_minus = at_minus_one - known;
+    let quadratic = (odd_plus + odd_minus) * interpolation.inverse_two;
+    let linear_plus_cubic = (odd_plus - odd_minus) * interpolation.inverse_two;
+    // q(2) = q0 + 2 q1 + 4 q2 + 8 q3 + 16 q4.
+    let linear_plus_four_cubic =
+        (at_two - constant - E::from_u64(4) * quadratic - E::from_u64(16) * leading)
+            * interpolation.inverse_two;
+    let cubic = (linear_plus_four_cubic - linear_plus_cubic) * interpolation.inverse_three;
+    [
+        constant,
+        linear_plus_cubic - cubic,
+        quadratic,
+        cubic,
+        leading,
+    ]
+}
+
 /// Round coefficients of a materialized product round.
 ///
 /// The round sums the pair products at `X = 1` and infinity, plus `X = -1`
@@ -237,36 +285,6 @@ fn accumulate_round<E: Field + Ring + Unreduced, const LANES: usize>(
 ) -> [E; MAX_TREE_STAGE_Q_DEGREE + 1] {
     let inverse_one_minus_tau = (E::one() - tau).inverse();
     let parent_weights = ParentWeights::new(parent_weights);
-    let arity_two_coefficients = |constant: E, at_one: E, leading: E| {
-        [
-            constant,
-            at_one - constant - leading,
-            leading,
-            E::zero(),
-            E::zero(),
-        ]
-    };
-    let arity_four_coefficients =
-        |constant: E, at_one: E, leading: E, at_minus_one: E, at_two: E| {
-            let known = constant + leading;
-            // `odd_plus` is q1 + q2 + q3 and `odd_minus` is -q1 + q2 - q3.
-            let odd_plus = at_one - known;
-            let odd_minus = at_minus_one - known;
-            let quadratic = (odd_plus + odd_minus) * interpolation.inverse_two;
-            let linear_plus_cubic = (odd_plus - odd_minus) * interpolation.inverse_two;
-            // q(2) = q0 + 2 q1 + 4 q2 + 8 q3 + 16 q4.
-            let linear_plus_four_cubic =
-                (at_two - constant - E::from_u64(4) * quadratic - E::from_u64(16) * leading)
-                    * interpolation.inverse_two;
-            let cubic = (linear_plus_four_cubic - linear_plus_cubic) * interpolation.inverse_three;
-            [
-                constant,
-                linear_plus_cubic - cubic,
-                quadratic,
-                cubic,
-                leading,
-            ]
-        };
     #[cfg(not(debug_assertions))]
     let arity_two_values = || {
         accumulate_equality_weighted_values(
@@ -338,7 +356,14 @@ fn accumulate_round<E: Field + Ring + Unreduced, const LANES: usize>(
             None => {
                 let [at_zero, at_one, leading, at_minus_one, at_two] =
                     arity_four_values_with_zero();
-                arity_four_coefficients(at_zero, at_one, leading, at_minus_one, at_two)
+                arity_four_coefficients(
+                    at_zero,
+                    at_one,
+                    leading,
+                    at_minus_one,
+                    at_two,
+                    interpolation,
+                )
             }
             Some(inverse) => {
                 #[cfg(debug_assertions)]
@@ -349,7 +374,14 @@ fn accumulate_round<E: Field + Ring + Unreduced, const LANES: usize>(
                 let constant = (claim - tau * at_one) * inverse;
                 #[cfg(debug_assertions)]
                 debug_assert_eq!(constant, at_zero);
-                arity_four_coefficients(constant, at_one, leading, at_minus_one, at_two)
+                arity_four_coefficients(
+                    constant,
+                    at_one,
+                    leading,
+                    at_minus_one,
+                    at_two,
+                    interpolation,
+                )
             }
         },
     }
@@ -365,6 +397,7 @@ pub(super) struct ClassIndexedProductSubcheckProver<E: Field, const LANES: usize
     input_claim: E,
     interpolation: RoundInterpolation<E>,
     arity: ProductArity,
+    cached_materialized_values: Option<CachedProductValues<E>>,
     num_rounds: usize,
     rounds_completed: usize,
 }
@@ -440,6 +473,7 @@ impl<E: Field + Ring, const LANES: usize> ClassIndexedProductSubcheckProver<E, L
                 )
             })?,
             arity,
+            cached_materialized_values: None,
             num_rounds: equality_point.len(),
             rounds_completed: 0,
         })
@@ -450,6 +484,82 @@ impl<E: Field + Ring, const LANES: usize> ClassIndexedProductSubcheckProver<E, L
             .final_value()
             .map(|claims| claims.to_vec())
             .ok_or_else(|| AkitaError::Internal("product stage was not fully folded".into()))
+    }
+}
+
+fn add_suffix_default<E: Field, const N: usize>(
+    mut values: [E; N],
+    first: &[E],
+    second: &[E],
+    explicit_pairs: usize,
+    default_vals: [E; N],
+) -> [E; N] {
+    let suffix_weight = SplitEqualitySuffixMass::new(first, second)
+        .and_then(|s| s.weight_from(explicit_pairs))
+        .expect("split equality and exact prefix were validated at construction");
+    for (v, d) in values.iter_mut().zip(default_vals) {
+        *v += suffix_weight * d;
+    }
+    values
+}
+
+impl<E: Field + Ring + Fold + Unreduced, const LANES: usize>
+    ClassIndexedProductSubcheckProver<E, LANES>
+{
+    fn can_cache_next_round(&self) -> bool {
+        self.rounds_completed + 1 < self.num_rounds
+            && (E::one() - self.split_eq.current_tau()).inverse().is_some()
+    }
+
+    fn materialize_with_optional_cache(
+        &self,
+        layout: ExactPrefixLayout,
+        row_at: impl Fn(usize) -> [E; LANES] + Sync + Send,
+        padding: [E; LANES],
+    ) -> (ExactPrefixTable<[E; LANES]>, Option<CachedProductValues<E>>) {
+        if !self.can_cache_next_round() {
+            return (layout.materialize(row_at, padding), None);
+        }
+        let (first, second) = self.split_eq.remaining_eq_tables();
+        let pw = ParentWeights::new(&self.parent_weights);
+        match self.arity {
+            ProductArity::Two => {
+                let (table, values) = layout.materialize_and_accumulate_pair_terms(
+                    row_at,
+                    padding,
+                    first,
+                    second,
+                    |l, r, w| (arity_two_product_values(l, r, pw), [w; 2]),
+                );
+                let pad = table.default_value();
+                let values = add_suffix_default(
+                    values,
+                    first,
+                    second,
+                    table.explicit_len().div_ceil(2),
+                    arity_two_product_values(pad, pad, pw),
+                );
+                (table, Some(CachedProductValues::ArityTwo(values)))
+            }
+            ProductArity::Four => {
+                let (table, values) = layout.materialize_and_accumulate_pair_terms(
+                    row_at,
+                    padding,
+                    first,
+                    second,
+                    |l, r, w| (arity_four_product_values(l, r, pw), [w; 4]),
+                );
+                let pad = table.default_value();
+                let values = add_suffix_default(
+                    values,
+                    first,
+                    second,
+                    table.explicit_len().div_ceil(2),
+                    arity_four_product_values(pad, pad, pw),
+                );
+                (table, Some(CachedProductValues::ArityFour(values)))
+            }
+        }
     }
 }
 
@@ -549,23 +659,47 @@ impl<E: Field + Ring + Fold + Unreduced, const LANES: usize> EqFactoredSumcheckI
                     domain_len = table.domain_len(),
                 )
                 .entered();
-                accumulate_round(
-                    equality_prefix_weights,
-                    equality_suffix_weights,
-                    table.explicit_len().div_ceil(2),
-                    table.default_value(),
-                    |pair_index| {
-                        (
-                            table.value_or_default(2 * pair_index),
-                            table.value_or_default(2 * pair_index + 1),
-                        )
-                    },
-                    self.arity,
-                    &self.parent_weights,
-                    claim,
-                    self.split_eq.current_tau(),
-                    self.interpolation,
-                )
+                let tau = self.split_eq.current_tau();
+                if let (Some(cached), Some(inverse)) = (
+                    self.cached_materialized_values.take(),
+                    (E::one() - tau).inverse(),
+                ) {
+                    match cached {
+                        CachedProductValues::ArityTwo([at_one, leading]) => {
+                            let constant = (claim - tau * at_one) * inverse;
+                            arity_two_coefficients(constant, at_one, leading)
+                        }
+                        CachedProductValues::ArityFour([at_one, leading, at_minus_one, at_two]) => {
+                            let constant = (claim - tau * at_one) * inverse;
+                            arity_four_coefficients(
+                                constant,
+                                at_one,
+                                leading,
+                                at_minus_one,
+                                at_two,
+                                self.interpolation,
+                            )
+                        }
+                    }
+                } else {
+                    accumulate_round(
+                        equality_prefix_weights,
+                        equality_suffix_weights,
+                        table.explicit_len().div_ceil(2),
+                        table.default_value(),
+                        |pair_index| {
+                            (
+                                table.value_or_default(2 * pair_index),
+                                table.value_or_default(2 * pair_index + 1),
+                            )
+                        },
+                        self.arity,
+                        &self.parent_weights,
+                        claim,
+                        tau,
+                        self.interpolation,
+                    )
+                }
             }
         };
         OmittedConstantPoly::from_q_coefficients(coefficients[..=self.arity.degree()].to_vec())
@@ -581,7 +715,7 @@ impl<E: Field + Ring + Fold + Unreduced, const LANES: usize> EqFactoredSumcheckI
                         "digit_range_prepare_deferred_second_round",
                         live_digits = source.live_len(),
                         lane_count = LANES,
-                        kernel_strategy = if source.class_count() == MAX_QUARTET_TABLE_CLASS_COUNT {
+                        kernel_strategy = if source.class_count() <= MAX_QUARTET_TABLE_CLASS_COUNT {
                             "quartet-coefficient-table"
                         } else {
                             "factorized-pair-rescan"
@@ -589,7 +723,7 @@ impl<E: Field + Ring + Fold + Unreduced, const LANES: usize> EqFactoredSumcheckI
                     )
                     .entered();
                     let folded_pairs = FoldedProductPairTable::new(nodes, challenge);
-                    let coefficients = if source.class_count() == MAX_QUARTET_TABLE_CLASS_COUNT {
+                    let coefficients = if source.class_count() <= MAX_QUARTET_TABLE_CLASS_COUNT {
                         let _span = tracing::info_span!(
                             "digit_range_build_second_round_quartet_table",
                             class_count = source.class_count(),
@@ -664,23 +798,26 @@ impl<E: Field + Ring + Fold + Unreduced, const LANES: usize> EqFactoredSumcheckI
                     let padding = std::array::from_fn(|lane| {
                         E::fold_one(&fold_context, padding_pair[lane], padding_pair[lane])
                     });
-                    Some(self.quartet_layout.materialize(
-                        |quartet_index| {
-                            let (left_pair, right_pair) =
-                                source.ordered_pair_indices_for_quartet(quartet_index);
-                            let left = folded_pairs.row_by_pair_index(left_pair);
-                            let right = folded_pairs.row_by_pair_index(right_pair);
-                            std::array::from_fn(|lane| {
-                                E::fold_one(&fold_context, left[lane], right[lane])
-                            })
-                        },
+                    let quartet_row = |quartet_index: usize| {
+                        let (left_pair, right_pair) =
+                            source.ordered_pair_indices_for_quartet(quartet_index);
+                        let left = folded_pairs.row_by_pair_index(left_pair);
+                        let right = folded_pairs.row_by_pair_index(right_pair);
+                        std::array::from_fn(|lane| {
+                            E::fold_one(&fold_context, left[lane], right[lane])
+                        })
+                    };
+                    Some(self.materialize_with_optional_cache(
+                        self.quartet_layout,
+                        quartet_row,
                         padding,
                     ))
                 }
                 ProductTableState::Compact(_) | ProductTableState::Materialized(_) => None,
             };
-            if let Some(table) = folded_after_two_rounds {
+            if let Some((table, cached)) = folded_after_two_rounds {
                 self.product_table = ProductTableState::Materialized(table);
+                self.cached_materialized_values = cached;
                 self.rounds_completed += 1;
                 return;
             }
@@ -706,17 +843,17 @@ impl<E: Field + Ring + Fold + Unreduced, const LANES: usize> EqFactoredSumcheckI
                     .entered();
                     FoldedProductPairTable::new(nodes, challenge)
                 };
-                Some(self.pair_layout.materialize(
-                    |pair_index| {
-                        folded_pairs.row_by_pair_index(source.ordered_pair_index(pair_index))
-                    },
-                    folded_pairs.row_by_pair_index(0),
-                ))
+                let pair_row = |pair_index: usize| {
+                    folded_pairs.row_by_pair_index(source.ordered_pair_index(pair_index))
+                };
+                let padding = folded_pairs.row_by_pair_index(0);
+                Some(self.materialize_with_optional_cache(self.pair_layout, pair_row, padding))
             }
             ProductTableState::FirstChallengeFolded(_) | ProductTableState::Materialized(_) => None,
         };
-        if let Some(table) = folded_from_compact {
+        if let Some((table, cached)) = folded_from_compact {
             self.product_table = ProductTableState::Materialized(table);
+            self.cached_materialized_values = cached;
         } else if let ProductTableState::Materialized(table) = &mut self.product_table {
             let _span = tracing::info_span!(
                 "digit_range_fold_lanes",
@@ -727,11 +864,54 @@ impl<E: Field + Ring + Fold + Unreduced, const LANES: usize> EqFactoredSumcheckI
             )
             .entered();
             let fold_context = E::precompute(challenge);
+            let fold_row = |left: [E; LANES], right: [E; LANES]| {
+                std::array::from_fn(|lane| E::fold_one(&fold_context, left[lane], right[lane]))
+            };
+            if self.rounds_completed + 1 < self.num_rounds
+                && (E::one() - self.split_eq.current_tau()).inverse().is_some()
+            {
+                let (first, second) = self.split_eq.remaining_eq_tables();
+                let pw = ParentWeights::new(&self.parent_weights);
+                let cached = match self.arity {
+                    ProductArity::Two => {
+                        let values = table
+                            .fold_and_accumulate_pair_terms(fold_row, first, second, |l, r, w| {
+                                (arity_two_product_values(l, r, pw), [w; 2])
+                            })
+                            .expect("validated exact-prefix product state can fold");
+                        let pad = table.default_value();
+                        CachedProductValues::ArityTwo(add_suffix_default(
+                            values,
+                            first,
+                            second,
+                            table.explicit_len().div_ceil(2),
+                            arity_two_product_values(pad, pad, pw),
+                        ))
+                    }
+                    ProductArity::Four => {
+                        let values = table
+                            .fold_and_accumulate_pair_terms(fold_row, first, second, |l, r, w| {
+                                (arity_four_product_values(l, r, pw), [w; 4])
+                            })
+                            .expect("validated exact-prefix product state can fold");
+                        let pad = table.default_value();
+                        CachedProductValues::ArityFour(add_suffix_default(
+                            values,
+                            first,
+                            second,
+                            table.explicit_len().div_ceil(2),
+                            arity_four_product_values(pad, pad, pw),
+                        ))
+                    }
+                };
+                self.cached_materialized_values = Some(cached);
+                self.rounds_completed += 1;
+                return;
+            }
             table
-                .fold_in_place(|left, right| {
-                    std::array::from_fn(|lane| E::fold_one(&fold_context, left[lane], right[lane]))
-                })
+                .fold_in_place(fold_row)
                 .expect("validated exact-prefix product state can fold");
+            self.cached_materialized_values = None;
         }
         self.rounds_completed += 1;
     }
@@ -836,5 +1016,130 @@ mod tests {
     #[test]
     fn interpolated_rounds_match_full_coefficients_for_delayed_sums() {
         check_all_arities::<Ext2<Prime64Offset59>>();
+    }
+
+    fn check_fused_product_rounds_at_boundary_taus<
+        E: Field + Ring + Fold + Unreduced,
+        const LANES: usize,
+    >(
+        basis: usize,
+        num_vars: usize,
+        live_len: usize,
+        parent_weights: Vec<E>,
+    ) {
+        use super::super::compact_digit_source::RangeImageClass;
+        use crate::sources::packed_digits::PackedSignedDigits;
+        use akita_params::FlatBooleanDomain;
+
+        let plan = DigitRangePlan::new(basis).unwrap();
+        let half = (basis / 2) as i8;
+        let digits: Vec<i8> = (0..live_len)
+            .map(|i| ((i * 7 + 3) % basis) as i8 - half)
+            .collect();
+        let source = CompactDigitSource::new(
+            PackedSignedDigits::from_i8_digits_auto(digits.clone()),
+            FlatBooleanDomain::new(live_len, num_vars).unwrap(),
+            plan,
+        )
+        .unwrap();
+        let leaf_polynomials = plan.leaf_coeffs::<E>();
+        let arity = ProductArity::new(plan.product_stage_arities()[0]).unwrap();
+        let nodes = ProductNodeTable::<E, LANES>::new(plan, &leaf_polynomials, 0).unwrap();
+
+        let boundary = [E::zero(), E::one(), -E::one(), E::from_u64(13)];
+        let equality_point: Vec<E> = (0..num_vars).map(|i| boundary[(i + 1) % 4]).collect();
+        let challenges: Vec<E> = (0..num_vars).map(|i| boundary[(i + 2) % 4]).collect();
+
+        let mut dense: Vec<[E; LANES]> = (0..(1usize << num_vars))
+            .map(|i| {
+                nodes.row(RangeImageClass::from_balanced_digit(
+                    digits.get(i).copied().unwrap_or(0),
+                    basis / 2,
+                ))
+            })
+            .collect();
+        let mut ref_eq = GruenSplitEq::new(&equality_point).unwrap();
+        let dense_round = |dense: &[[E; LANES]], split_eq: &GruenSplitEq<E>| {
+            let (first, second) = split_eq.remaining_eq_tables();
+            accumulate_equality_weighted_values(
+                first,
+                second,
+                dense.len() / 2,
+                |p| product_coefficients(dense[2 * p], dense[2 * p + 1], arity, &parent_weights),
+                product_coefficients(
+                    [E::zero(); LANES],
+                    [E::zero(); LANES],
+                    arity,
+                    &parent_weights,
+                ),
+            )
+        };
+        let r0 = dense_round(&dense, &ref_eq);
+        let mut claim = r0[0] + ref_eq.current_tau() * r0[1..].iter().copied().sum::<E>();
+        let mut prover = ClassIndexedProductSubcheckProver::<E, LANES>::new(
+            source,
+            plan,
+            &leaf_polynomials,
+            0,
+            parent_weights.clone(),
+            &equality_point,
+            claim,
+        )
+        .unwrap();
+        for (round, &challenge) in challenges.iter().enumerate() {
+            let expected = dense_round(&dense, &ref_eq);
+            assert_eq!(
+                prover.compute_round_eq_factored(round, claim),
+                OmittedConstantPoly::from_q_coefficients(expected[..=arity.degree()].to_vec()),
+                "product round {round} mismatch (basis={basis}, vars={num_vars})"
+            );
+            claim = expected[..=arity.degree()]
+                .iter()
+                .rev()
+                .fold(E::zero(), |a, &c| a * challenge + c);
+            prover.ingest_challenge(round, challenge);
+            ref_eq.bind(challenge);
+            let ctx = E::precompute(challenge);
+            dense = dense
+                .chunks_exact(2)
+                .map(|p| std::array::from_fn(|l| E::fold_one(&ctx, p[0][l], p[1][l])))
+                .collect();
+        }
+        assert_eq!(prover.final_child_claims().unwrap(), dense[0].to_vec());
+    }
+
+    #[test]
+    fn fused_materialized_product_rounds_match_dense_at_boundary_taus() {
+        use jolt_field::One;
+        check_fused_product_rounds_at_boundary_taus::<Prime128Offset275, 2>(
+            16,
+            6,
+            45,
+            vec![Prime128Offset275::one()],
+        );
+        check_fused_product_rounds_at_boundary_taus::<Prime128Offset275, 2>(
+            16,
+            12,
+            3501,
+            vec![Prime128Offset275::one()],
+        );
+        check_fused_product_rounds_at_boundary_taus::<Ext2<Prime64Offset59>, 2>(
+            16,
+            12,
+            3501,
+            vec![Ext2::<Prime64Offset59>::one()],
+        );
+        check_fused_product_rounds_at_boundary_taus::<Prime128Offset275, 4>(
+            32,
+            12,
+            3501,
+            vec![Prime128Offset275::one()],
+        );
+        check_fused_product_rounds_at_boundary_taus::<Ext2<Prime64Offset59>, 4>(
+            32,
+            12,
+            3501,
+            vec![Ext2::<Prime64Offset59>::one()],
+        );
     }
 }

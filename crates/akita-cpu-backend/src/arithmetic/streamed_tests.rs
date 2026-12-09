@@ -246,7 +246,7 @@ fn streamed_relation_rows_match_cached_kernel() {
     )
     .expect("streamed rows");
     let cached = prepared
-        .with_shared_ntt::<D, _>(cyclic_key(extent), |cyclic_ntt| {
+        .with_shared_cyclic_ntt::<D, _>(cyclic_key(extent), |cyclic_ntt| {
             prepared.with_shared_ntt::<D, _>(negacyclic_key(extent), |negacyclic_ntt| {
                 fused_split_eq_quotients_prover_bounds(
                     negacyclic_ntt,
@@ -290,7 +290,7 @@ fn streamed_relation_rows_match_cached_q32_kernel() {
     )
     .expect("streamed rows");
     let cached = prepared
-        .with_shared_ntt::<D, _>(cyclic_key(extent), |cyclic_ntt| {
+        .with_shared_cyclic_ntt::<D, _>(cyclic_key(extent), |cyclic_ntt| {
             prepared.with_shared_ntt::<D, _>(negacyclic_key(extent), |negacyclic_ntt| {
                 fused_split_eq_quotients_prover_bounds(
                     negacyclic_ntt,
@@ -322,8 +322,16 @@ fn cached_and_streamed_reject_the_same_short_matrix_shape() {
     let streamed = digit_relation_rows_streamed_prover_bounds(view.as_slice(), 1, &e_hat, 2);
     assert!(streamed.is_err());
 
-    let cached = prepared.with_shared_ntt::<D, _>(cyclic_key(1), |cyclic_ntt| {
-        digit_relation_rows_cached_prover_bounds::<F, D>(cyclic_ntt, cyclic_ntt, 1, &e_hat, 2)
+    let cached = prepared.with_shared_cyclic_ntt::<D, _>(cyclic_key(1), |cyclic_ntt| {
+        prepared.with_shared_ntt::<D, _>(negacyclic_key(1), |negacyclic_ntt| {
+            digit_relation_rows_cached_prover_bounds::<F, D>(
+                negacyclic_ntt,
+                cyclic_ntt,
+                1,
+                &e_hat,
+                2,
+            )
+        })
     });
     assert!(cached.is_err());
 }
@@ -353,7 +361,7 @@ fn streamed_chunked_z_quotient_matches_cached_kernel() {
     )
     .expect("streamed rows");
     let cached = prepared
-        .with_shared_ntt::<D, _>(cyclic_key(extent), |cyclic_ntt| {
+        .with_shared_cyclic_ntt::<D, _>(cyclic_key(extent), |cyclic_ntt| {
             prepared.with_shared_ntt::<D, _>(negacyclic_key(extent), |negacyclic_ntt| {
                 fused_split_eq_quotients_prover_bounds(
                     negacyclic_ntt,
@@ -404,7 +412,7 @@ fn streamed_chunked_t_rows_match_cached_kernel() {
     )
     .expect("streamed rows");
     let cached = prepared
-        .with_shared_ntt::<D128, _>(
+        .with_shared_cyclic_ntt::<D128, _>(
             NttCacheKey::from_matrix_shape(D128, 1, T_LEN, NttTransformDomain::Cyclic).unwrap(),
             |cyclic_ntt| {
                 prepared.with_shared_ntt::<D128, _>(
@@ -434,14 +442,14 @@ fn drop_built_ntt_slots_frees_and_rebuilds() {
     let prepared = prepared();
     let key = cyclic_key(D);
     prepared
-        .with_shared_ntt::<D, _>(key, |_| Ok(()))
+        .with_shared_cyclic_ntt::<D, _>(key, |_| Ok(()))
         .expect("build slot");
     assert!(prepared.shared_ntt_cache_bytes() > 0);
     let freed = prepared.drop_built_ntt_slots().unwrap();
     assert!(freed > 0);
     assert_eq!(prepared.shared_ntt_cache_bytes(), 0);
     prepared
-        .with_shared_ntt::<D, _>(key, |_| Ok(()))
+        .with_shared_cyclic_ntt::<D, _>(key, |_| Ok(()))
         .expect("slot rebuilds after release");
     assert!(prepared.shared_ntt_cache_bytes() > 0);
 }
@@ -474,7 +482,7 @@ fn dropping_built_slots_does_not_invalidate_active_reader() {
     let prepared = prepared();
     let key = cyclic_key(D);
     prepared
-        .with_shared_ntt::<D, _>(key, |_| Ok(()))
+        .with_shared_cyclic_ntt::<D, _>(key, |_| Ok(()))
         .expect("build slot");
     let bytes = prepared.shared_ntt_cache_bytes();
     let builds_before = prepared.ntt_slot_build_count.load(Ordering::Relaxed);
@@ -484,7 +492,7 @@ fn dropping_built_slots_does_not_invalidate_active_reader() {
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
             prepared
-                .with_shared_ntt::<D, _>(key, |ntt| {
+                .with_shared_cyclic_ntt::<D, _>(key, |ntt| {
                     entered.wait();
                     released.wait();
                     assert_eq!(ntt.cache_bytes(), bytes);
@@ -500,7 +508,7 @@ fn dropping_built_slots_does_not_invalidate_active_reader() {
     });
 
     prepared
-        .with_shared_ntt::<D, _>(key, |_| Ok(()))
+        .with_shared_cyclic_ntt::<D, _>(key, |_| Ok(()))
         .expect("released slot rebuilds");
     assert_eq!(
         prepared.ntt_slot_build_count.load(Ordering::Relaxed),

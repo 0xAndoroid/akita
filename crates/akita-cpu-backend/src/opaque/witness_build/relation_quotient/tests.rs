@@ -57,20 +57,16 @@ fn fused_high_half_rows_match_independent_ring_products_for_non_power_of_two_ran
         let consistency_rows = (0..challenge_count)
             .map(|index| ring::<D>(901 + 19 * index as u64))
             .collect::<Vec<_>>();
-        let got = parallel_high_half_accumulate_a_rows::<F, D>(
+        let got = parallel_accumulate_a_rows::<F, D, false>(
             &challenges,
             &relation_rows,
             row_rank,
             Some(&consistency_rows),
         )
         .unwrap();
-        let got_without_consistency = parallel_high_half_accumulate_a_rows::<F, D>(
-            &challenges,
-            &relation_rows,
-            row_rank,
-            None,
-        )
-        .unwrap();
+        let got_without_consistency =
+            parallel_accumulate_a_rows::<F, D, false>(&challenges, &relation_rows, row_rank, None)
+                .unwrap();
         let mut expected = vec![[F::zero(); D]; row_rank + 1];
         let mut expected_without_consistency = vec![[F::zero(); D]; row_rank];
         for (challenge_index, challenge) in sparse.iter().enumerate() {
@@ -134,7 +130,7 @@ fn fused_high_half_rows_reject_malformed_dimensions_and_challenges() {
             1,
         )
         .unwrap();
-        assert!(parallel_high_half_accumulate_a_rows::<F, D>(&challenges, &rows, 1, None).is_err());
+        assert!(parallel_accumulate_a_rows::<F, D, false>(&challenges, &rows, 1, None).is_err());
     }
     let challenges = Challenges::from_sparse(
         vec![SparseChallenge {
@@ -145,11 +141,9 @@ fn fused_high_half_rows_reject_malformed_dimensions_and_challenges() {
         1,
     )
     .unwrap();
-    assert!(parallel_high_half_accumulate_a_rows::<F, D>(&challenges, &rows, 0, None).is_err());
-    assert!(parallel_high_half_accumulate_a_rows::<F, D>(&challenges, &rows, 2, None).is_err());
-    assert!(
-        parallel_high_half_accumulate_a_rows::<F, D>(&challenges, &rows, 1, Some(&[])).is_err()
-    );
+    assert!(parallel_accumulate_a_rows::<F, D, false>(&challenges, &rows, 0, None).is_err());
+    assert!(parallel_accumulate_a_rows::<F, D, false>(&challenges, &rows, 2, None).is_err());
+    assert!(parallel_accumulate_a_rows::<F, D, false>(&challenges, &rows, 1, Some(&[])).is_err());
 }
 
 #[test]
@@ -183,7 +177,7 @@ fn sparse_high_half_streaming_matches_ring_multiplication_reference() {
         .iter()
         .map(|ring| ring.unwrap_or_else(|| CyclotomicRing::from_coefficients([F::zero(); D])))
         .collect::<Vec<_>>();
-    let got = parallel_high_half_accumulate_a_rows::<F, D>(&challenges, &rows, 1, None).unwrap();
+    let got = parallel_accumulate_a_rows::<F, D, false>(&challenges, &rows, 1, None).unwrap();
     let mut expected = vec![F::zero(); D];
     for (idx, ring) in rings.iter().enumerate() {
         if let Some(ring) = ring {
@@ -193,4 +187,68 @@ fn sparse_high_half_streaming_matches_ring_multiplication_reference() {
     }
 
     assert_eq!(got[0].as_slice(), expected);
+}
+
+#[test]
+fn cyclic_a_accumulation_recovers_exact_quotient_under_fold_identity() {
+    const D: usize = 8;
+    for (row_rank, count) in [(1, 4), (3, 7)] {
+        let sparse: Vec<_> = (0..count)
+            .map(|i| match i % 4 {
+                0 => SparseChallenge {
+                    positions: vec![].into(),
+                    coeffs: vec![].into(),
+                },
+                1 => SparseChallenge {
+                    positions: vec![0].into(),
+                    coeffs: vec![1].into(),
+                },
+                2 => SparseChallenge {
+                    positions: vec![1, 5, 7].into(),
+                    coeffs: vec![-1, 2, 1].into(),
+                },
+                _ => SparseChallenge {
+                    positions: vec![2, 6].into(),
+                    coeffs: vec![1, -1].into(),
+                },
+            })
+            .collect();
+        let challenges = Challenges::from_sparse(sparse.clone(), count, 1).unwrap();
+        let rel: Vec<_> = (0..count * row_rank)
+            .map(|i| ring::<D>(41 + 13 * i as u64))
+            .collect();
+        let cons: Vec<_> = (0..count).map(|i| ring::<D>(701 + 29 * i as u64)).collect();
+        let high_half =
+            parallel_accumulate_a_rows::<F, D, false>(&challenges, &rel, row_rank, Some(&cons))
+                .unwrap();
+        let cyclic =
+            parallel_accumulate_a_rows::<F, D, true>(&challenges, &rel, row_rank, Some(&cons))
+                .unwrap();
+        assert_eq!(cyclic[0], high_half[0]);
+        for r in 0..row_rank {
+            let (mut sum_neg, mut sum_cyc) = (CyclotomicRing::<F, D>::zero(), [F::zero(); D]);
+            for (c_idx, ch) in sparse.iter().enumerate() {
+                let (c_ring, t_ring) = (
+                    sparse_challenge_as_ring::<D>(ch),
+                    &rel[c_idx * row_rank + r],
+                );
+                sum_neg += c_ring * *t_ring;
+                for p in 0..D {
+                    for s in 0..D {
+                        sum_cyc[(p + s) % D] += c_ring.coefficients()[p] * t_ring.coefficients()[s];
+                    }
+                }
+            }
+            assert_eq!(cyclic[r + 1], sum_cyc);
+            let q_az = ring::<D>(1200 + 37 * r as u64);
+            let az_cyc = sum_neg + q_az + q_az;
+            let got = CyclotomicRing::from_coefficients(std::array::from_fn(|k| {
+                (cyclic[r + 1][k] - az_cyc.coefficients()[k]).half()
+            }));
+            assert_eq!(
+                got,
+                CyclotomicRing::from_coefficients(high_half[r + 1]) - q_az
+            );
+        }
+    }
 }

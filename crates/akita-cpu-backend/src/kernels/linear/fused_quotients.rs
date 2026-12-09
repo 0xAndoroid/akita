@@ -1,4 +1,7 @@
 use super::*;
+use crate::arithmetic::CyclicNttBaseView;
+use akita_algebra::ntt::prime::MontCoeff;
+use akita_params::CommitmentSliceGeometry;
 use std::ops::Range;
 
 mod planning;
@@ -192,8 +195,10 @@ fn fused_split_eq_quotients_with_params<
     let t_chunk_width = plan.t_chunk_width.ok_or_else(|| {
         AkitaError::InvalidSetup("CRT parameters cannot represent one t_hat term".to_string())
     })?;
-    let b_result = accumulate_cyclic_i8_rows(&source, t_hat, plan, t_chunk_width, params);
-    let a_result = accumulate_centered_quotient_rows(&source, z_folded_rings, plan, params);
+    let (b_result, a_result) = cfg_join!(
+        || accumulate_cyclic_i8_rows(&source, t_hat, plan, t_chunk_width, params),
+        || accumulate_centered_quotient_rows(&source, z_folded_rings, plan, params)
+    );
 
     Ok(FusedQuotientRows {
         b_cyclic: b_result,
@@ -717,8 +722,8 @@ pub(crate) fn fused_split_eq_quotients<F: Field + CanonicalEncoding, const D: us
     z_folded_max_abs: u32,
 ) -> Result<FusedQuotientRows<F, D>, AkitaError> {
     fused_split_eq_quotients_with_digit_bound(
-        slot,
-        slot,
+        Some(slot),
+        slot.into(),
         n_b,
         n_a,
         t_hat,
@@ -729,9 +734,9 @@ pub(crate) fn fused_split_eq_quotients<F: Field + CanonicalEncoding, const D: us
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn fused_split_eq_quotients_prover_bounds<F: Field + CanonicalEncoding, const D: usize>(
+pub fn fused_split_eq_quotients_prover_bounds<'a, F: Field + CanonicalEncoding, const D: usize>(
     negacyclic_slot: &PreparedNttCache<D>,
-    cyclic_slot: &PreparedNttCache<D>,
+    cyclic_slot: impl Into<CyclicNttSlot<'a, D>>,
     n_b: usize,
     n_a: usize,
     t_hat: &[[i8; D]],
@@ -741,8 +746,8 @@ pub fn fused_split_eq_quotients_prover_bounds<F: Field + CanonicalEncoding, cons
 ) -> Result<FusedQuotientRows<F, D>, AkitaError> {
     let t_digit_abs_bound = fused_quotient_digit_bound(log_basis_outer)?;
     fused_split_eq_quotients_with_digit_bound(
-        negacyclic_slot,
-        cyclic_slot,
+        Some(negacyclic_slot),
+        cyclic_slot.into(),
         n_b,
         n_a,
         t_hat,
@@ -752,10 +757,33 @@ pub fn fused_split_eq_quotients_prover_bounds<F: Field + CanonicalEncoding, cons
     )
 }
 
+pub(crate) fn fused_split_eq_quotients_prover_bounds_cyclic_only<
+    'a,
+    F: Field + CanonicalEncoding,
+    const D: usize,
+>(
+    cyclic_slot: impl Into<CyclicNttSlot<'a, D>>,
+    n_b: usize,
+    t_hat: &[[i8; D]],
+    log_basis_outer: u32,
+) -> Result<FusedQuotientRows<F, D>, AkitaError> {
+    let t_digit_abs_bound = fused_quotient_digit_bound(log_basis_outer)?;
+    fused_split_eq_quotients_with_digit_bound(
+        None,
+        cyclic_slot.into(),
+        n_b,
+        0,
+        t_hat,
+        &[],
+        0,
+        t_digit_abs_bound,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fused_split_eq_quotients_with_digit_bound<F: Field + CanonicalEncoding, const D: usize>(
-    negacyclic_slot: &PreparedNttCache<D>,
-    cyclic_slot: &PreparedNttCache<D>,
+    negacyclic_slot: Option<&PreparedNttCache<D>>,
+    cyclic_slot: CyclicNttSlot<'_, D>,
     n_b: usize,
     n_a: usize,
     t_hat: &[[i8; D]],
@@ -763,75 +791,405 @@ fn fused_split_eq_quotients_with_digit_bound<F: Field + CanonicalEncoding, const
     z_folded_max_abs: u32,
     t_digit_abs_bound: u64,
 ) -> Result<FusedQuotientRows<F, D>, AkitaError> {
-    macro_rules! run {
-        ($neg_base:expr, $cyc_base:expr) => {{
-            let (neg_base, cyc_base) = ($neg_base, $cyc_base);
-            let (params, cyclic_params) = (neg_base.params(), cyc_base.params());
-            if params != cyclic_params {
-                return Err(AkitaError::InvalidSetup(
-                    "cyclic and negacyclic NTT profiles do not match".into(),
-                ));
-            }
-            let neg = match neg_base.negacyclic() {
-                Some(neg) => neg,
-                None if n_a == 0 => &[],
-                None => {
-                    return Err(AkitaError::InvalidSetup(
-                        "negacyclic NTT domain not prepared".into(),
-                    ));
+    macro_rules! run_profile {
+        ($profile:ident, $method:ident) => {
+            if const { crt_profile_selectable::<F>(CrtNttProfile::$profile) } {
+                if let Some(cyc_base) = cyclic_slot.$method() {
+                    let params = cyc_base.params;
+                    let neg = match negacyclic_slot {
+                        Some(slot) => {
+                            let nb = slot.$method().ok_or_else(|| {
+                                AkitaError::InvalidSetup(
+                                    "cyclic and negacyclic NTT profiles do not match".into(),
+                                )
+                            })?;
+                            if nb.params() != params {
+                                return Err(AkitaError::InvalidSetup(
+                                    "cyclic and negacyclic NTT profiles do not match".into(),
+                                ));
+                            }
+                            match nb.negacyclic() {
+                                Some(neg) => neg,
+                                None if n_a == 0 => &[],
+                                None => {
+                                    return Err(AkitaError::InvalidSetup(
+                                        "negacyclic NTT domain not prepared".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        None if n_a == 0 => &[],
+                        None => {
+                            return Err(AkitaError::InvalidSetup(
+                                "negacyclic NTT domain not prepared".into(),
+                            ));
+                        }
+                    };
+                    let plan = plan_fused_quotients::<F, _, _, D>(
+                        t_hat,
+                        z_folded_rings,
+                        n_b,
+                        n_a,
+                        z_folded_max_abs,
+                        t_digit_abs_bound,
+                        params,
+                    )?;
+                    return fused_split_eq_quotients_with_params(
+                        FusedMatrixSource::Cached {
+                            negacyclic: neg,
+                            cyclic: cyc_base.cyclic,
+                        },
+                        t_hat,
+                        z_folded_rings,
+                        plan,
+                        params,
+                    );
                 }
-            };
-            let cyc = cyc_base
-                .cyclic()
-                .ok_or_else(|| AkitaError::InvalidSetup("cyclic NTT domain not prepared".into()))?;
-            let plan = plan_fused_quotients::<F, _, _, D>(
-                t_hat,
-                z_folded_rings,
-                n_b,
-                n_a,
-                z_folded_max_abs,
-                t_digit_abs_bound,
-                params,
-            )?;
-            fused_split_eq_quotients_with_params(
-                FusedMatrixSource::Cached {
-                    negacyclic: neg,
-                    cyclic: cyc,
-                },
-                t_hat,
-                z_folded_rings,
-                plan,
-                params,
-            )
-        }};
+            }
+        };
     }
-    match (
-        negacyclic_slot.q32_base(),
-        cyclic_slot.q32_base(),
-        negacyclic_slot.q64_base(),
-        cyclic_slot.q64_base(),
-        negacyclic_slot.q128_base(),
-        cyclic_slot.q128_base(),
+    run_profile!(Q32, q32_base);
+    run_profile!(Q64, q64_base);
+    run_profile!(Q128, q128_base);
+    Err(AkitaError::InvalidSetup(
+        "cyclic and negacyclic NTT profiles do not match".into(),
+    ))
+}
+
+pub(super) fn unpack_device_cyclic_rings<
+    F: Field + CanonicalEncoding,
+    const K: usize,
+    const D: usize,
+>(
+    limbs: &[i32],
+    expected_rings: usize,
+    params: &CrtNttParamSet<i32, K, D>,
+) -> Result<Vec<CyclotomicRing<F, D>>, AkitaError> {
+    let stride = K
+        .checked_mul(D)
+        .ok_or_else(|| AkitaError::Internal("device cyclic output stride overflow".into()))?;
+    let expected_len = expected_rings
+        .checked_mul(stride)
+        .ok_or_else(|| AkitaError::Internal("device cyclic output length overflow".into()))?;
+    if limbs.len() != expected_len {
+        return Err(AkitaError::Internal(format!(
+            "device cyclic output length mismatch: expected {expected_len}, actual {}",
+            limbs.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(expected_rings);
+    for ring_limbs in limbs.chunks_exact(stride) {
+        let mut crt = CyclotomicCrtNtt::<i32, K, D>::zero();
+        for (k, dst) in crt.limbs.iter_mut().enumerate() {
+            let src = &ring_limbs[k * D..(k + 1) * D];
+            for (slot, &val) in dst.iter_mut().zip(src.iter()) {
+                *slot = MontCoeff::from_raw(val);
+            }
+        }
+        out.push(crt.to_ring_cyclic(params));
+    }
+    Ok(out)
+}
+
+pub(crate) struct MultiSliceBPlan<'a> {
+    pub(crate) physical_n_b: usize,
+    pub(crate) planes_per_claim: usize,
+    pub(crate) geometry: &'a CommitmentSliceGeometry,
+    pub(crate) log_basis_outer: u32,
+}
+
+pub(super) type CyclicMatrixLimbs<'a, const K: usize> = ([i32; K], [&'a [i32]; K], &'a [i32]);
+
+pub(super) fn cyclic_matrix_limbs<'a, const K: usize, const D: usize>(
+    base: &CyclicNttBaseView<'a, K, D>,
+    num_rows: usize,
+    width: usize,
+) -> Option<CyclicMatrixLimbs<'a, K>> {
+    let required = num_rows.checked_mul(width)?;
+    if base.cyclic.len() < required {
+        return None;
+    }
+    let primes = std::array::from_fn(|k| base.params.primes[k].p);
+    let twiddles = std::array::from_fn(|k| {
+        let pows = base.params.twiddles[k].fwd_cyclic_powers();
+        // SAFETY: `MontCoeff<i32>` is `#[repr(transparent)]` over `i32`.
+        unsafe { std::slice::from_raw_parts(pows.as_ptr().cast::<i32>(), pows.len()) }
+    });
+    let limb_count = required.checked_mul(K)?.checked_mul(D)?;
+    // SAFETY: `CyclotomicCrtNtt<i32, K, D>` and `MontCoeff<i32>` are `#[repr(transparent)]`.
+    let matrix_limbs =
+        unsafe { std::slice::from_raw_parts(base.cyclic.as_ptr().cast::<i32>(), limb_count) };
+    Some((primes, twiddles, matrix_limbs))
+}
+
+fn with_cyclic_matrix_view<const K: usize, const D: usize, R>(
+    base: &CyclicNttBaseView<'_, K, D>,
+    num_rows: usize,
+    width: usize,
+    f: impl FnOnce(&CyclicMatrixView<'_>) -> Option<R>,
+) -> Option<R> {
+    let backing_bytes = base.backing_bytes?;
+    let (primes, twiddles, matrix_limbs) = cyclic_matrix_limbs(base, num_rows, width)?;
+    f(&CyclicMatrixView {
+        ring_d: D,
+        num_primes: K,
+        num_rows,
+        width,
+        primes: &primes,
+        fwd_twiddles: &twiddles,
+        matrix_limbs,
+        matrix_backing_bytes: backing_bytes,
+        matrix_device_cache: base.device_cache,
+    })
+}
+
+macro_rules! dispatch_cyclic_device {
+    ($slot:expr, $call:ident, $($arg:expr),+) => {{
+        let slot = $slot.into();
+        if const { crt_profile_selectable::<F>(CrtNttProfile::Q32) } {
+            if let Some(cyc) = slot.q32_base() {
+                return $call::<F, _, D>(&cyc, $($arg),+);
+            }
+        }
+        if const { crt_profile_selectable::<F>(CrtNttProfile::Q64) } {
+            if let Some(cyc) = slot.q64_base() {
+                return $call::<F, _, D>(&cyc, $($arg),+);
+            }
+        }
+        if const { crt_profile_selectable::<F>(CrtNttProfile::Q128) } {
+            if let Some(cyc) = slot.q128_base() {
+                return $call::<F, _, D>(&cyc, $($arg),+);
+            }
+        }
+        None
+    }};
+}
+
+fn try_device_centered_cyclic<F: Field + CanonicalEncoding, const K: usize, const D: usize>(
+    base: &CyclicNttBaseView<'_, K, D>,
+    num_rows: usize,
+    z_folded_rings: &[[i32; D]],
+    z_backing_bytes: Option<usize>,
+    z_folded_max_abs: u32,
+) -> Option<Result<Vec<CyclotomicRing<F, D>>, AkitaError>> {
+    let device = CYCLIC_QUOTIENT_DEVICE.get()?;
+    let width = z_folded_rings.len();
+    if num_rows == 0 || width == 0 {
+        return None;
+    }
+    let declared_bound = u64::from(z_folded_max_abs).max(1);
+    let chunk_width = safe_crt_chunk_width::<F, i32, K, D>(base.params, width, declared_bound)?;
+    if chunk_width < width
+        || base
+            .params
+            .primes
+            .iter()
+            .any(|p| declared_bound >= p.p as u64)
+    {
+        return None;
+    }
+    let result = with_cyclic_matrix_view(base, num_rows, width, |view| {
+        device.centered_i32_cyclic(
+            view,
+            z_folded_rings.as_flattened(),
+            z_backing_bytes,
+            declared_bound,
+        )
+    })?;
+    Some(
+        result
+            .and_then(|limbs| unpack_device_cyclic_rings::<F, K, D>(&limbs, num_rows, base.params)),
+    )
+}
+
+fn try_device_multi_slice_i8_cyclic<
+    F: Field + CanonicalEncoding,
+    const K: usize,
+    const D: usize,
+>(
+    base: &CyclicNttBaseView<'_, K, D>,
+    t_hat_planes: &[[i8; D]],
+    t_hat_backing_bytes: Option<usize>,
+    plan: &MultiSliceBPlan<'_>,
+) -> Option<Result<Vec<CyclotomicRing<F, D>>, AkitaError>> {
+    let device = CYCLIC_QUOTIENT_DEVICE.get()?;
+    let n_b = plan.physical_n_b;
+    let geometry = plan.geometry;
+    let total_rows = geometry.slice_count().get().checked_mul(n_b)?;
+    let width = geometry.physical_input_width();
+    if total_rows == 0 || width == 0 {
+        return None;
+    }
+    let per_block = geometry.ring_elements_per_block_per_polynomial();
+    let max_blocks = geometry.max_blocks_per_slice();
+    let stride_per_poly = max_blocks.checked_mul(per_block).filter(|&s| s > 0)?;
+    let num_polys = width / stride_per_poly;
+    if num_polys == 0 || num_polys * stride_per_poly != width {
+        return None;
+    }
+    let num_live_blocks = geometry.block_ranges().last().map(|r| r.end)?;
+    if plan.planes_per_claim != num_live_blocks.checked_mul(per_block)?
+        || t_hat_planes.len() != num_polys.saturating_mul(plan.planes_per_claim)
+    {
+        return None;
+    }
+    let digit_bound = match fused_quotient_digit_bound(plan.log_basis_outer) {
+        Ok(bound) => bound,
+        Err(error) => return Some(Err(error)),
+    };
+    if safe_crt_chunk_width::<F, i32, K, D>(base.params, width, digit_bound)? < width {
+        return None;
+    }
+    let slice_ranges: Vec<(usize, usize)> = geometry
+        .block_ranges()
+        .iter()
+        .map(|r| (r.start, r.end))
+        .collect();
+    let input = MultiSliceCyclicInput {
+        t_hat_flat: t_hat_planes.as_flattened(),
+        t_hat_backing_bytes,
+        planes_per_claim: plan.planes_per_claim,
+        per_block,
+        max_blocks,
+        slice_block_ranges: &slice_ranges,
+        digit_bound,
+    };
+    let result = with_cyclic_matrix_view(base, n_b, width, |view| {
+        device.multi_slice_i8_cyclic(view, &input)
+    })?;
+    Some(
+        result.and_then(|limbs| {
+            unpack_device_cyclic_rings::<F, K, D>(&limbs, total_rows, base.params)
+        }),
+    )
+}
+
+fn centered_cyclic_rows_with_base<F: Field + CanonicalEncoding, const K: usize, const D: usize>(
+    base: &CyclicNttBaseView<'_, K, D>,
+    num_rows: usize,
+    z_folded_rings: &[[i32; D]],
+    z_backing_bytes: Option<usize>,
+    z_folded_max_abs: u32,
+) -> Option<Result<Vec<CyclotomicRing<F, D>>, AkitaError>> {
+    if let Some(res) = try_device_centered_cyclic::<F, K, D>(
+        base,
+        num_rows,
+        z_folded_rings,
+        z_backing_bytes,
+        z_folded_max_abs,
     ) {
-        (Some(neg), Some(cyc), _, _, _, _)
-            if const { crt_profile_selectable::<F>(CrtNttProfile::Q32) } =>
-        {
-            run!(neg, cyc)
-        }
-        (_, _, Some(neg), Some(cyc), _, _)
-            if const { crt_profile_selectable::<F>(CrtNttProfile::Q64) } =>
-        {
-            run!(neg, cyc)
-        }
-        (_, _, _, _, Some(neg), Some(cyc))
-            if const { crt_profile_selectable::<F>(CrtNttProfile::Q128) } =>
-        {
-            run!(neg, cyc)
-        }
-        _ => Err(AkitaError::InvalidSetup(
-            "cyclic and negacyclic NTT profiles do not match".into(),
-        )),
+        return Some(res);
     }
+    let width = z_folded_rings.len();
+    if num_rows == 0 || width == 0 {
+        return Some(Ok(vec![CyclotomicRing::<F, D>::zero(); num_rows]));
+    }
+    let required = num_rows.checked_mul(width)?;
+    if base.cyclic.len() < required {
+        return None;
+    }
+    let actual_bound = centered_rows_abs_bound(z_folded_rings, width);
+    if actual_bound == 0 {
+        return Some(Ok(vec![CyclotomicRing::<F, D>::zero(); num_rows]));
+    }
+    let capacity_bound = u64::from(z_folded_max_abs).max(actual_bound);
+    let chunk_width = safe_crt_chunk_width::<F, i32, K, D>(base.params, width, capacity_bound)?;
+    let lut = (actual_bound <= u64::from(CENTERED_LUT_MAX_ABS))
+        .then(|| CenteredMontLut::<i32, K>::new(base.params, actual_bound as i32));
+    let dot_batch = base.params.pointwise_dot_batch_size();
+    let num_chunks = width.div_ceil(chunk_width);
+    let tiles_per_chunk = MIN_FUSED_TILES.div_ceil(num_chunks).max(1);
+    let base_tile_width = (FUSED_L2_CACHE_BYTES / (K * D * size_of::<i32>())).max(1);
+    let mut rows = vec![CyclotomicRing::<F, D>::zero(); num_rows];
+    for chunk_idx in 0..num_chunks {
+        let chunk = FusedQuotientPlan::chunk_range(width, chunk_width, chunk_idx);
+        let tile_width = base_tile_width.min(chunk.len().div_ceil(tiles_per_chunk).max(1));
+        let num_tiles = chunk.len().div_ceil(tile_width);
+        let accs = cfg_fold_reduce!(
+            0..num_tiles,
+            || vec![CyclotomicCrtNtt::<i32, K, D>::zero(); num_rows],
+            |mut accs: Vec<CyclotomicCrtNtt<i32, K, D>>, tile_idx| {
+                let tile_start = chunk.start + tile_idx * tile_width;
+                let tile_end = (tile_start + tile_width).min(chunk.end);
+                let mut rhs_buf = vec![CyclotomicCrtNtt::<i32, K, D>::zero(); dot_batch];
+                let mut col = tile_start;
+                while col < tile_end {
+                    let run_end = (col + dot_batch).min(tile_end);
+                    let run_len = run_end - col;
+                    for (offset, (slot, z_row)) in rhs_buf[..run_len]
+                        .iter_mut()
+                        .zip(&z_folded_rings[col..run_end])
+                        .enumerate()
+                    {
+                        for row in 0..num_rows {
+                            base.cyclic[row * width + col + offset].prefetch();
+                        }
+                        // SAFETY: `lut` was built with `actual_bound >= max |z_row|`.
+                        unsafe {
+                            slot.assign_centered_i32_cyclic(z_row, base.params, lut.as_ref())
+                        };
+                    }
+                    for (row, acc) in accs.iter_mut().enumerate() {
+                        let row_base = row * width + col;
+                        acc.add_assign_pointwise_dot(
+                            &base.cyclic[row_base..row_base + run_len],
+                            &rhs_buf[..run_len],
+                            base.params,
+                        );
+                    }
+                    col = run_end;
+                }
+                accs
+            },
+            |mut left: Vec<CyclotomicCrtNtt<i32, K, D>>,
+             right: Vec<CyclotomicCrtNtt<i32, K, D>>| {
+                for (dst, src) in left.iter_mut().zip(&right) {
+                    add_ntt_into(dst, src, base.params);
+                }
+                left
+            }
+        );
+        for (dst, acc) in rows.iter_mut().zip(&accs) {
+            *dst += acc.to_ring_cyclic::<F>(base.params);
+        }
+    }
+    Some(Ok(rows))
+}
+
+pub(crate) fn centered_cyclic_rows<'a, F: Field + CanonicalEncoding, const D: usize>(
+    cyclic_slot: impl Into<CyclicNttSlot<'a, D>>,
+    num_rows: usize,
+    z_folded_rings: &[[i32; D]],
+    z_backing_bytes: Option<usize>,
+    z_folded_max_abs: u32,
+) -> Option<Result<Vec<CyclotomicRing<F, D>>, AkitaError>> {
+    dispatch_cyclic_device!(
+        cyclic_slot,
+        centered_cyclic_rows_with_base,
+        num_rows,
+        z_folded_rings,
+        z_backing_bytes,
+        z_folded_max_abs
+    )
+}
+
+pub(crate) fn try_multi_slice_i8_cyclic_rows_device<
+    'a,
+    F: Field + CanonicalEncoding,
+    const D: usize,
+>(
+    cyclic_slot: impl Into<CyclicNttSlot<'a, D>>,
+    t_hat_planes: &[[i8; D]],
+    t_hat_backing_bytes: Option<usize>,
+    plan: &MultiSliceBPlan<'_>,
+) -> Option<Result<Vec<CyclotomicRing<F, D>>, AkitaError>> {
+    dispatch_cyclic_device!(
+        cyclic_slot,
+        try_device_multi_slice_i8_cyclic,
+        t_hat_planes,
+        t_hat_backing_bytes,
+        plan
+    )
 }
 
 #[cfg(test)]

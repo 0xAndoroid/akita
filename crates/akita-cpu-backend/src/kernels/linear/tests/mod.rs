@@ -286,6 +286,8 @@ mod api;
 mod chunking;
 mod compression;
 mod crt_dense;
+mod device;
+pub(crate) use device::mock_schoolbook_field_device_factory;
 mod digit_matvec;
 mod fused;
 mod reduced_profiles;

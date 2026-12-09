@@ -8,11 +8,14 @@ use akita_params::SUPPORTED_COMMITMENT_RING_DIMS;
 use akita_types::{AkitaExpandedSetup, RingVec};
 use jolt_field::solinas::parallel::*;
 use jolt_field::{CanonicalEncoding, Field};
+use std::any::Any;
 use std::borrow::Cow;
-use std::mem::size_of;
+use std::mem::{size_of, MaybeUninit};
 use std::sync::{Arc, OnceLock};
 
 const MAX_DENSE_DIGIT_CACHE_BYTES: usize = 512 * 1024 * 1024;
+#[cfg(feature = "parallel")]
+const SIGNED_DIFF_PAR_CHUNK: usize = 1 << 15;
 
 fn nonzero_prefix_len<F: Field>(values: &[F]) -> usize {
     // Dense inputs usually end in a nonzero coefficient. Avoid launching a
@@ -59,10 +62,13 @@ pub(super) struct DenseDigitCache {
 pub struct DensePoly<F: Field> {
     /// Actual multilinear variable count of the source witness.
     pub(super) num_vars: usize,
+    // MUST be declared before `coeffs` so cached zero-copy GPU handles drop before `coeffs`.
+    device_cache: OnceLock<Box<dyn Any + Send + Sync>>,
     /// Flat field coefficients in sequential block order (untagged compact
     /// [`RingVec`]; see [`MIN_FLAT_COEFF_LEN`] for the physical padding).
     coeffs: DenseCoefficients<F>,
     nonzero_coeff_len: usize,
+    verified_centered_reach: Option<(u128, u128)>,
     digit_cache: OnceLock<DenseDigitCache>,
 }
 
@@ -81,8 +87,10 @@ impl<F: Field + Clone> Clone for DensePoly<F> {
     fn clone(&self) -> Self {
         Self {
             num_vars: self.num_vars,
+            device_cache: OnceLock::new(),
             coeffs: self.coeffs.clone(),
             nonzero_coeff_len: self.nonzero_coeff_len,
+            verified_centered_reach: self.verified_centered_reach,
             digit_cache: OnceLock::new(),
         }
     }
@@ -139,6 +147,10 @@ impl<F: Field> DensePoly<F> {
         self.nonzero_coeff_len
     }
 
+    pub(crate) const fn verified_centered_reach(&self) -> Option<(u128, u128)> {
+        self.verified_centered_reach
+    }
+
     pub(crate) fn nonzero_ring_coeffs<const D: usize>(
         &self,
     ) -> Result<&[CyclotomicRing<F, D>], AkitaError> {
@@ -190,6 +202,11 @@ impl<F: Field> DensePoly<F> {
 }
 
 impl<F: Field + CanonicalEncoding> DensePoly<F> {
+    /// Device-handle cache tied strictly to the immutable backing of `field_coeffs()`.
+    pub(super) fn device_cache(&self) -> &OnceLock<Box<dyn Any + Send + Sync>> {
+        &self.device_cache
+    }
+
     pub(crate) fn from_setup_prefix(
         setup: Arc<AkitaExpandedSetup<F>>,
         num_vars: usize,
@@ -209,8 +226,10 @@ impl<F: Field + CanonicalEncoding> DensePoly<F> {
         }
         Ok(Self {
             num_vars,
+            device_cache: OnceLock::new(),
             coeffs: DenseCoefficients::SetupPrefix { setup, len },
             nonzero_coeff_len: len,
+            verified_centered_reach: None,
             digit_cache: OnceLock::new(),
         })
     }
@@ -253,8 +272,10 @@ impl<F: Field + CanonicalEncoding> DensePoly<F> {
 
         Ok(Self {
             num_vars,
+            device_cache: OnceLock::new(),
             coeffs: DenseCoefficients::Owned(RingVec::from_coeffs(coeffs)),
             nonzero_coeff_len,
+            verified_centered_reach: None,
             digit_cache: OnceLock::new(),
         })
     }
@@ -285,8 +306,115 @@ impl<F: Field + CanonicalEncoding> DensePoly<F> {
         values.shrink_to_fit();
         Ok(Self {
             num_vars,
+            device_cache: OnceLock::new(),
             coeffs: DenseCoefficients::Owned(RingVec::from_coeffs(values)),
             nonzero_coeff_len,
+            verified_centered_reach: None,
+            digit_cache: OnceLock::new(),
+        })
+    }
+
+    /// Store a prefix of a `2^num_vars` evaluation table populated from signed
+    /// `u64` differences `a - b` in `[-(2^64 - 1), 2^64 - 1]`.
+    ///
+    /// Computes the exact `(max_neg_abs, max_pos)` reach and nonzero prefix
+    /// length while populating the buffer so `committed_centered_reach` returns
+    /// in O(1) whenever both extrema fit within the caller's centering window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the domain overflows `usize` or `prefix_len` exceeds it.
+    pub fn from_signed_u64_diffs(
+        num_vars: usize,
+        prefix_len: usize,
+        diff: impl Fn(usize) -> (u64, u64) + Send + Sync,
+    ) -> Result<Self, AkitaError> {
+        let domain_len = checked::pow2(num_vars)
+            .ok_or_else(|| AkitaError::InvalidInput(format!("2^{num_vars} does not fit usize")))?;
+        if prefix_len > domain_len {
+            return Err(AkitaError::InvalidSize {
+                expected: domain_len,
+                actual: prefix_len,
+            });
+        }
+        if prefix_len == 0 {
+            return Ok(Self {
+                num_vars,
+                device_cache: OnceLock::new(),
+                coeffs: DenseCoefficients::Owned(RingVec::from_coeffs(Vec::new())),
+                nonzero_coeff_len: 0,
+                verified_centered_reach: Some((0, 0)),
+                digit_cache: OnceLock::new(),
+            });
+        }
+
+        let padded_cap = checked::align_up(prefix_len, MIN_FLAT_COEFF_LEN)
+            .ok_or_else(|| AkitaError::InvalidInput("dense prefix alignment overflow".into()))?;
+        let mut values = Vec::<F>::with_capacity(padded_cap);
+        let spare = &mut values.spare_capacity_mut()[..prefix_len];
+
+        let fill_chunk = |base: usize, chunk: &mut [MaybeUninit<F>]| -> (u64, u64, usize) {
+            let mut neg_max = 0u64;
+            let mut pos_max = 0u64;
+            let mut last_nz = 0usize;
+            for (offset, slot) in chunk.iter_mut().enumerate() {
+                let (a, b) = diff(base + offset);
+                let val = if a == b {
+                    F::zero()
+                } else if a > b {
+                    let mag = a - b;
+                    pos_max = pos_max.max(mag);
+                    let v = F::from_u64(mag);
+                    if v != F::zero() {
+                        last_nz = base + offset + 1;
+                    }
+                    v
+                } else {
+                    let mag = b - a;
+                    neg_max = neg_max.max(mag);
+                    let v = -F::from_u64(mag);
+                    if v != F::zero() {
+                        last_nz = base + offset + 1;
+                    }
+                    v
+                };
+                let _ = slot.write(val);
+            }
+            (neg_max, pos_max, last_nz)
+        };
+
+        #[cfg(feature = "parallel")]
+        let (neg_max, pos_max, nonzero_coeff_len) = spare
+            .par_chunks_mut(SIGNED_DIFF_PAR_CHUNK)
+            .enumerate()
+            .map(|(chunk_idx, chunk)| fill_chunk(chunk_idx * SIGNED_DIFF_PAR_CHUNK, chunk))
+            .reduce(
+                || (0u64, 0u64, 0usize),
+                |(n0, p0, z0), (n1, p1, z1)| (n0.max(n1), p0.max(p1), z0.max(z1)),
+            );
+
+        #[cfg(not(feature = "parallel"))]
+        let (neg_max, pos_max, nonzero_coeff_len) = fill_chunk(0, spare);
+
+        // SAFETY: `fill_chunk` initialized every element of `spare[..prefix_len]`.
+        unsafe {
+            values.set_len(prefix_len);
+        }
+
+        let physical_len = checked::align_up(nonzero_coeff_len, MIN_FLAT_COEFF_LEN)
+            .ok_or_else(|| AkitaError::InvalidInput("dense prefix alignment overflow".into()))?;
+        values.truncate(nonzero_coeff_len);
+        values.resize(physical_len, F::zero());
+        if physical_len == 0 || physical_len + MIN_FLAT_COEFF_LEN < values.capacity() {
+            values.shrink_to_fit();
+        }
+
+        Ok(Self {
+            num_vars,
+            device_cache: OnceLock::new(),
+            coeffs: DenseCoefficients::Owned(RingVec::from_coeffs(values)),
+            nonzero_coeff_len,
+            verified_centered_reach: Some((u128::from(neg_max), u128::from(pos_max))),
             digit_cache: OnceLock::new(),
         })
     }
@@ -322,8 +450,10 @@ impl<F: Field + CanonicalEncoding> DensePoly<F> {
 
         Ok(Self {
             num_vars: total.trailing_zeros() as usize,
+            device_cache: OnceLock::new(),
             coeffs: DenseCoefficients::Owned(RingVec::from_coeffs(flat)),
             nonzero_coeff_len,
+            verified_centered_reach: None,
             digit_cache: OnceLock::new(),
         })
     }

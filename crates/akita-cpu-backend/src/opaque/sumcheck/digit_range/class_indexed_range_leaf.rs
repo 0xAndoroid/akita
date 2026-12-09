@@ -2,7 +2,7 @@
 
 use super::class_indexed_state::ClassIndexedTableState;
 use super::compact_digit_source::CompactDigitSource;
-use super::exact_prefix::ExactPrefixLayout;
+use super::exact_prefix::{ExactPrefixLayout, ExactPrefixTable};
 use super::range_class_tables::{
     FoldedRangeImagePairTable, OrderedRangePairCoefficients, SecondRoundRangeQuartetCoefficients,
 };
@@ -147,6 +147,7 @@ pub(crate) struct ClassIndexedRangeLeafProver<E: Field> {
     input_claim: E,
     polynomial_coefficients: SmallPoly<E>,
     depressed_quartic: Option<DepressedQuartic<E>>,
+    cached_materialized_sums: Option<[E; MAX_TREE_STAGE_Q_DEGREE]>,
     num_rounds: usize,
     rounds_completed: usize,
 }
@@ -187,6 +188,7 @@ impl<E: Field + Ring> ClassIndexedRangeLeafProver<E> {
             split_eq: GruenSplitEq::new(equality_point)?,
             input_claim,
             depressed_quartic,
+            cached_materialized_sums: None,
             polynomial_coefficients,
             num_rounds: equality_point.len(),
             rounds_completed: 0,
@@ -264,15 +266,19 @@ impl<E: Field + Ring + Fold + Unreduced> ClassIndexedRangeLeafProver<E> {
                 };
                 match &self.depressed_quartic {
                     Some(quartic) => {
-                        let sums = accumulate_equality_weighted_pair_terms(
-                            equality_prefix_weights,
-                            equality_suffix_weights,
-                            pair_count,
-                            |pair_index, weight| {
-                                let (left, right) = pair_at(pair_index);
-                                quartic.pair_terms(left, right, weight)
-                            },
-                        );
+                        let sums = if let Some(cached) = self.cached_materialized_sums.take() {
+                            cached
+                        } else {
+                            accumulate_equality_weighted_pair_terms(
+                                equality_prefix_weights,
+                                equality_suffix_weights,
+                                pair_count,
+                                |pair_index, weight| {
+                                    let (left, right) = pair_at(pair_index);
+                                    quartic.pair_terms(left, right, weight)
+                                },
+                            )
+                        };
                         let nonconstant: [E; MAX_TREE_STAGE_Q_DEGREE] =
                             std::array::from_fn(|index| quartic.scales[index] * sums[index]);
                         // The normalized claim is `q(0) + tau (q(1) - q(0))`.
@@ -335,6 +341,28 @@ impl<E: Field + Ring + Fold + Unreduced> ClassIndexedRangeLeafProver<E> {
     pub(crate) fn current_full_eq_factor_evals(&self) -> (E, E) {
         self.split_eq.linear_factor_evals()
     }
+
+    fn materialize_with_optional_cache(
+        &self,
+        layout: ExactPrefixLayout,
+        value_at: impl Fn(usize) -> E + Sync + Send,
+        padding: E,
+    ) -> (ExactPrefixTable<E>, Option<[E; MAX_TREE_STAGE_Q_DEGREE]>) {
+        if self.rounds_completed + 1 < self.num_rounds {
+            if let Some(quartic) = self.depressed_quartic {
+                let (first, second) = self.split_eq.remaining_eq_tables();
+                let (table, sums) = layout.materialize_and_accumulate_pair_terms(
+                    value_at,
+                    padding,
+                    first,
+                    second,
+                    |left, right, weight| quartic.pair_terms(left, right, weight),
+                );
+                return (table, Some(sums));
+            }
+        }
+        (layout.materialize(value_at, padding), None)
+    }
 }
 
 impl<E: Field + Ring + Fold + Unreduced> EqFactoredSumcheckInstanceProver<E>
@@ -370,7 +398,7 @@ impl<E: Field + Ring + Fold + Unreduced> EqFactoredSumcheckInstanceProver<E>
         if self.rounds_completed == 0 && self.num_rounds >= 2 {
             let deferred = match &self.range_image {
                 RangeImageTableState::Compact(CompactRangeLeafState { source, .. })
-                    if source.class_count() == MAX_QUARTET_TABLE_CLASS_COUNT =>
+                    if source.class_count() <= MAX_QUARTET_TABLE_CLASS_COUNT =>
                 {
                     let _span = tracing::info_span!(
                         "digit_range_prepare_deferred_second_round",
@@ -450,21 +478,24 @@ impl<E: Field + Ring + Fold + Unreduced> EqFactoredSumcheckInstanceProver<E>
                     let fold_context = E::precompute(challenge);
                     let padding_pair = folded_pairs.value_by_pair_index(0);
                     let padding = E::fold_one(&fold_context, padding_pair, padding_pair);
-                    Some(self.quartet_layout.materialize(
-                        |quartet_index| {
-                            let (left_pair, right_pair) =
-                                source.ordered_pair_indices_for_quartet(quartet_index);
-                            let left = folded_pairs.value_by_pair_index(left_pair);
-                            let right = folded_pairs.value_by_pair_index(right_pair);
-                            E::fold_one(&fold_context, left, right)
-                        },
+                    let quartet_value = |quartet_index: usize| {
+                        let (left_pair, right_pair) =
+                            source.ordered_pair_indices_for_quartet(quartet_index);
+                        let left = folded_pairs.value_by_pair_index(left_pair);
+                        let right = folded_pairs.value_by_pair_index(right_pair);
+                        E::fold_one(&fold_context, left, right)
+                    };
+                    Some(self.materialize_with_optional_cache(
+                        self.quartet_layout,
+                        quartet_value,
                         padding,
                     ))
                 }
                 RangeImageTableState::Compact(_) | RangeImageTableState::Materialized(_) => None,
             };
-            if let Some(table) = folded_after_two_rounds {
+            if let Some((table, cached_sums)) = folded_after_two_rounds {
                 self.range_image = RangeImageTableState::Materialized(table);
+                self.cached_materialized_sums = cached_sums;
                 self.rounds_completed += 1;
                 return;
             }
@@ -489,18 +520,18 @@ impl<E: Field + Ring + Fold + Unreduced> EqFactoredSumcheckInstanceProver<E>
                     .entered();
                     FoldedRangeImagePairTable::new(source.classes(), challenge)
                 };
-                Some(self.pair_layout.materialize(
-                    |pair_index| {
-                        folded_pairs.value_by_pair_index(source.ordered_pair_index(pair_index))
-                    },
-                    folded_pairs.value_by_pair_index(0),
-                ))
+                let pair_value = |pair_index: usize| {
+                    folded_pairs.value_by_pair_index(source.ordered_pair_index(pair_index))
+                };
+                let padding = folded_pairs.value_by_pair_index(0);
+                Some(self.materialize_with_optional_cache(self.pair_layout, pair_value, padding))
             }
             RangeImageTableState::FirstChallengeFolded(_)
             | RangeImageTableState::Materialized(_) => None,
         };
-        if let Some(table) = folded_from_compact {
+        if let Some((table, cached_sums)) = folded_from_compact {
             self.range_image = RangeImageTableState::Materialized(table);
+            self.cached_materialized_sums = cached_sums;
         } else if let RangeImageTableState::Materialized(table) = &mut self.range_image {
             let _span = tracing::info_span!(
                 "digit_range_fold_range_image",
@@ -510,9 +541,26 @@ impl<E: Field + Ring + Fold + Unreduced> EqFactoredSumcheckInstanceProver<E>
             )
             .entered();
             let fold_context = E::precompute(challenge);
+            if self.rounds_completed + 1 < self.num_rounds {
+                if let Some(quartic) = self.depressed_quartic {
+                    let (first, second) = self.split_eq.remaining_eq_tables();
+                    let sums = table
+                        .fold_and_accumulate_pair_terms(
+                            |left, right| E::fold_one(&fold_context, left, right),
+                            first,
+                            second,
+                            |left, right, weight| quartic.pair_terms(left, right, weight),
+                        )
+                        .expect("validated exact-prefix range-image state can fold");
+                    self.cached_materialized_sums = Some(sums);
+                    self.rounds_completed += 1;
+                    return;
+                }
+            }
             table
                 .fold_in_place(|left, right| E::fold_one(&fold_context, left, right))
                 .expect("validated exact-prefix range-image state can fold");
+            self.cached_materialized_sums = None;
         }
         self.rounds_completed += 1;
     }
@@ -657,5 +705,77 @@ mod tests {
                 .map(|pair| F::fold_one(&fold_context, pair[0], pair[1]))
                 .collect();
         }
+    }
+
+    fn check_fused_quartic_leaf_at_boundary_taus<E: Field + Ring + Fold + Unreduced>(
+        num_vars: usize,
+        live_len: usize,
+    ) {
+        let plan = DigitRangePlan::new(16).unwrap();
+        let digits: Vec<i8> = (0..live_len)
+            .map(|i| ((i * 5 + 1) % 16) as i8 - 8)
+            .collect();
+        let source = CompactDigitSource::new(
+            PackedSignedDigits::from_i8_digits_auto(digits.clone()),
+            FlatBooleanDomain::new(live_len, num_vars).unwrap(),
+            plan,
+        )
+        .unwrap();
+        let polynomial = [3u64, 5, 7, 11, 13].map(E::from_u64).to_vec();
+        assert!(DepressedQuartic::new(&polynomial).is_some());
+
+        let boundary = [E::zero(), E::one(), -E::one(), E::from_u64(19)];
+        let equality_point: Vec<E> = (0..num_vars).map(|i| boundary[i % 4]).collect();
+        let challenges: Vec<E> = (0..num_vars).map(|i| boundary[(i + 1) % 4]).collect();
+        let mut dense: Vec<E> = (0..(1usize << num_vars))
+            .map(|i| {
+                let d = E::from_i64(i64::from(digits.get(i).copied().unwrap_or(0)));
+                d * (d + E::one())
+            })
+            .collect();
+        let mut ref_eq = GruenSplitEq::new(&equality_point).unwrap();
+        let small_poly = SmallPoly::new(&polynomial).unwrap();
+        let dense_round = |dense: &[E], split_eq: &GruenSplitEq<E>| {
+            let (first, second) = split_eq.remaining_eq_tables();
+            accumulate_round(
+                first,
+                second,
+                dense.len() / 2,
+                E::zero(),
+                |p| (dense[2 * p], dense[2 * p + 1]),
+                &small_poly,
+            )
+        };
+        let r0 = dense_round(&dense, &ref_eq);
+        let mut claim = r0[0] + ref_eq.current_tau() * r0[1..].iter().copied().sum::<E>();
+        let mut prover =
+            ClassIndexedRangeLeafProver::new(source, &equality_point, claim, polynomial).unwrap();
+        for (round, &challenge) in challenges.iter().enumerate() {
+            let expected = dense_round(&dense, &ref_eq);
+            assert_eq!(
+                prover.round_q_coefficients(round, claim),
+                expected,
+                "round {round}"
+            );
+            claim = expected
+                .iter()
+                .rev()
+                .fold(E::zero(), |acc, &c| acc * challenge + c);
+            prover.ingest_challenge(round, challenge);
+            ref_eq.bind(challenge);
+            let ctx = E::precompute(challenge);
+            dense = dense
+                .chunks_exact(2)
+                .map(|p| E::fold_one(&ctx, p[0], p[1]))
+                .collect();
+        }
+        assert_eq!(prover.final_range_image_eval().unwrap(), dense[0]);
+    }
+
+    #[test]
+    fn fused_quartic_leaf_rounds_match_dense_at_boundary_taus() {
+        use jolt_field::Prime128Offset275;
+        check_fused_quartic_leaf_at_boundary_taus::<Prime128Offset275>(12, 3501);
+        check_fused_quartic_leaf_at_boundary_taus::<Ext2<Prime64Offset59>>(12, 3501);
     }
 }

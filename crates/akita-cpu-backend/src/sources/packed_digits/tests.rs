@@ -387,7 +387,7 @@ fn writer_stays_in_the_final_partial_block_at_the_index_boundary() {
     let mut pending = [0; DIGITS_PER_BLOCK];
     pending[(usize::MAX - 3) % DIGITS_PER_BLOCK] = -1;
     let mut writer = PackedSignedDigitWriter {
-        storage: Arc::new(vec![0u8; VECTOR_LOAD_PADDING]),
+        storage: PackedStorage::Vec(Arc::new(vec![0u8; VECTOR_LOAD_PADDING])),
         encoded_len: 0,
         len: usize::MAX,
         bit_width: 2,
@@ -469,4 +469,105 @@ fn scanned_bounds_match_scalar_oracle_for_slices_and_zero_padding() {
             );
         }
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn neon_encoder_matches_portable_bytes_and_unmasked_bounds_for_all_widths() {
+    let mut rng = StdRng::seed_from_u64(0x4e45_4f4e);
+    let check = |digits: &[i8], bit_width: u8| {
+        let byte_len = encoded_byte_len(digits.len(), bit_width);
+        let (mut exp_bytes, mut act_bytes) = (vec![0u8; byte_len], vec![0u8; byte_len]);
+        let exp_bounds = encode_digits_portable(digits, bit_width, &mut exp_bytes);
+        let act_bounds = encode_digits(digits, bit_width, &mut act_bytes);
+        assert_eq!((act_bytes, act_bounds), (exp_bytes, exp_bounds));
+        act_bounds
+    };
+    for bit_width in 1..=8 {
+        for len in [0usize, 1, 7, 63, 64, 65, 127, 128, 193, 256] {
+            check(&random_digits(&mut rng, len, bit_width), bit_width);
+        }
+        if bit_width < 8 {
+            let mut oob = vec![0i8; DIGITS_PER_BLOCK * 2];
+            oob[37] = 1i8 << (bit_width - 1);
+            oob[101] = -(1i8 << (bit_width - 1)) - 1;
+            assert!(validate_bounds(check(&oob, bit_width), bit_width).is_err());
+        }
+    }
+}
+
+#[test]
+fn write_aligned_rows_parallel_and_balanced_decompose_match_reference() {
+    use crate::opaque::witness_build::balanced_decompose_centered_i32_i8_into;
+
+    const D: usize = 64;
+    let (num_digits, num_rows, digits_per_row) = (4usize, 256usize, 4 * D);
+    for log_basis in [2u32, 4, 6, 7, 8] {
+        let rows: Vec<[i32; D]> = (0..num_rows)
+            .map(|r| {
+                std::array::from_fn(|i| match (r, i) {
+                    (0, 0) => i32::MIN,
+                    (0, 1) => i32::MAX,
+                    (0, 2) => -1,
+                    (0, 3) => 0,
+                    (0, 4) => 1,
+                    (0, 5) => i32::MAX - 128,
+                    (0, 6) => i32::MIN + 128,
+                    _ => ((r as i32).wrapping_mul(19_381) ^ (i as i32).wrapping_mul(7919))
+                        .wrapping_mul(17),
+                })
+            })
+            .collect();
+        let (half_b, b) = (1i64 << (log_basis - 1), 1i64 << log_basis);
+        let mut expected_flat = vec![0i8; num_rows * digits_per_row];
+        for (r, row) in rows.iter().enumerate() {
+            let mut carry = row.map(i64::from);
+            for p in 0..num_digits {
+                for i in 0..D {
+                    let d = carry[i] & (b - 1);
+                    let bal = if d >= half_b { d - b } else { d };
+                    carry[i] = (carry[i] - bal) >> log_basis;
+                    expected_flat[r * digits_per_row + p * D + i] = bal as i8;
+                }
+            }
+        }
+        let (bit_width, start, total_len) =
+            (log_basis as u8, 128, 128 + num_rows * digits_per_row + 19);
+        let mut ref_w = PackedSignedDigitWriter::new(total_len, bit_width).unwrap();
+        ref_w.write_at(0, &[1, -1, 0]).unwrap();
+        ref_w.write_at(start, &expected_flat).unwrap();
+        let expected = ref_w.finish().unwrap();
+
+        let mut fused_w = PackedSignedDigitWriter::new(total_len, bit_width).unwrap();
+        fused_w.write_at(0, &[1, -1, 0]).unwrap();
+        assert!(fused_w
+            .write_aligned_rows_parallel(start, num_rows, digits_per_row, |row_idx, scratch| {
+                let (planes, _) = scratch.as_chunks_mut::<D>();
+                balanced_decompose_centered_i32_i8_into(&rows[row_idx], planes, log_basis);
+            })
+            .unwrap());
+        let actual = fused_w.finish().unwrap();
+        assert_eq!(
+            (actual.encoded_bytes(), actual.bounds()),
+            (expected.encoded_bytes(), expected.bounds())
+        );
+    }
+
+    // Zero-row aligned write still flushes a pending partial block.
+    let prefix = [3i8, -4, 1, 2, -1];
+    let mut exp_w = PackedSignedDigitWriter::new(256, 4).unwrap();
+    exp_w.write_at(0, &prefix).unwrap();
+    exp_w.write_at(64, &[]).unwrap();
+    let expected = exp_w.finish().unwrap();
+    let mut act_w = PackedSignedDigitWriter::new(256, 4).unwrap();
+    act_w.write_at(0, &prefix).unwrap();
+    assert!(act_w
+        .write_aligned_rows_parallel(64, 0, 64, |_, _| unreachable!())
+        .unwrap());
+    assert_eq!(act_w.position(), 64);
+    let actual = act_w.finish().unwrap();
+    assert_eq!(
+        (actual.encoded_bytes(), actual.bounds()),
+        (expected.encoded_bytes(), expected.bounds())
+    );
 }

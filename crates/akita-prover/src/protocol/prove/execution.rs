@@ -3,7 +3,7 @@ use super::registry::*;
 pub use super::registry::{BackendId, BackendRegistry, FixedFoldRoute, FoldExecutionPolicy};
 use super::{root, suffix, FoldPublicState, SuffixProverState};
 use crate::backend::*;
-use crate::SelectedProverOpeningData;
+use crate::{ProverOpeningData, SelectedProverOpeningData};
 use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
 use akita_error::AkitaError;
 use akita_params::BasisMode;
@@ -16,6 +16,15 @@ use jolt_field::{
 };
 use std::any::{Any, TypeId};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+pub type RecursiveFoldScope = fn(usize, &mut dyn FnMut());
+
+/// Optional wrapper around each recursive fold, given the fold's index and
+/// the fold to run exactly once on any thread before returning. A host sets
+/// it to choose where small folds execute (their rounds are too short to
+/// repay waking a large thread pool).
+pub static RECURSIVE_FOLD_SCOPE: OnceLock<RecursiveFoldScope> = OnceLock::new();
 
 static NEXT_PROOF: AtomicU64 = AtomicU64::new(1);
 
@@ -255,7 +264,7 @@ where
         + MulBaseUnreduced<Cfg::Field>
         + AkitaSerialize
         + 'static,
-    H: CommitmentHandleMetadata + 'static,
+    H: CommitmentHandleMetadata + Send + 'static,
 {
     let mut channel = akita_transcript::new_prover_channel(transcript_session);
     batched_prove_embedded(
@@ -296,8 +305,11 @@ where
         + MulBaseUnreduced<Cfg::Field>
         + AkitaSerialize
         + 'static,
-    H: CommitmentHandleMetadata + 'static,
+    H: CommitmentHandleMetadata + Send + 'static,
 {
+    // Declared first and entered last, so it times the release of this
+    // proof's state when the function returns.
+    let release_span = std::cell::OnceCell::new();
     let setup_batch = opening.setup_batch;
     let (resolved, digests, claims, grinding_plan, descriptor_bytes) = root::resolve_root::<Cfg, H>(
         expanded,
@@ -340,11 +352,12 @@ where
     let identity = NEXT_PROOF
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .map_err(|_| AkitaError::Internal("proof identity exhausted".into()))?;
+    let layout = claims.opening_layout().clone();
     let request = ProofRequest {
         setup: expanded,
         schedules,
         schedule: resolved.schedule(),
-        layout: claims.opening_layout(),
+        layout: &layout,
         identity,
         setup_batch,
     };
@@ -374,7 +387,7 @@ where
             statement,
         )?;
     }
-    let (mut public, mut resident) = root_executor.root(
+    let (public, resident) = root_executor.root(
         &mut handoff,
         &mut grinding,
         claims.opening_claims(),
@@ -382,34 +395,76 @@ where
         &claims.groups,
         basis,
     )?;
+    // Only the root fold reads the committed sources, so dropping their last
+    // references overlaps with the recursive folds; the scope joins before return.
+    let ProverOpeningData {
+        groups: root_sources,
+        ..
+    } = claims;
+    std::thread::scope(|scope| {
+        let _release = scope.spawn(move || drop(root_sources));
+        prove_recursive_folds(
+            registry, &owners, handoff, grinding, public, resident, selected,
+        )
+    })?;
+    let _ = release_span.set(tracing::info_span!("akita_release_proof_state").entered());
+    Ok(())
+}
+
+/// Recursive and terminal folds after the root, then the transcript finish.
+fn prove_recursive_folds<Cfg: CommitmentConfig>(
+    registry: &BackendRegistry<'_, Cfg>,
+    owners: &[BackendId],
+    mut handoff: FoldHandoff<'_, '_, '_, Cfg>,
+    mut grinding: ProverGrinding<'_>,
+    mut public: FoldPublicState<Cfg::Field, Cfg::ExtField>,
+    mut resident: ResidentSuccessor,
+    selected: Vec<bool>,
+) -> Result<(), AkitaError> {
+    let request = handoff.request;
     for index in 0..request.schedule.recursive_folds.len() {
         let owner = resident.owner;
         handoff.current = owner;
         handoff.next = *owners
             .get(index + 2)
             .ok_or_else(|| AkitaError::Internal("resolved route has no successor fold".into()))?;
-        (public, resident) = registry.slot(owner)?.recursive(
-            &mut handoff,
-            &mut grinding,
-            public,
-            resident,
-            index,
-        )?;
+        let executor = registry.slot(owner)?;
+        let mut state = Some((public, resident));
+        let mut outcome = None;
+        let mut fold = || {
+            if let Some((public, resident)) = state.take() {
+                outcome =
+                    Some(executor.recursive(&mut handoff, &mut grinding, public, resident, index));
+            }
+        };
+        match RECURSIVE_FOLD_SCOPE.get() {
+            Some(scope) => scope(index, &mut fold),
+            None => fold(),
+        }
+        (public, resident) = outcome.ok_or_else(|| {
+            AkitaError::Internal("recursive fold scope did not run the fold".into())
+        })??;
     }
     let owner = resident.owner;
     let levels = public.level + 1;
-    registry
-        .slot(owner)?
-        .terminal(owner, &request, &mut grinding, public, resident)?;
+    {
+        let _span = tracing::info_span!("akita_terminal_fold").entered();
+        registry
+            .slot(owner)?
+            .terminal(owner, request, &mut grinding, public, resident)?;
+    }
     if levels != request.schedule.num_fold_levels() {
         return Err(AkitaError::Internal(
             "proved fold count differs from schedule".into(),
         ));
     }
-    grinding.finish()?;
-    for (slot, selected) in registry.slots.iter().zip(selected) {
-        if selected {
-            slot.finish()?;
+    {
+        let _span = tracing::info_span!("akita_finish_proof").entered();
+        grinding.finish()?;
+        for (slot, selected) in registry.slots.iter().zip(selected) {
+            if selected {
+                slot.finish()?;
+            }
         }
     }
     Ok(())

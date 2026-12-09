@@ -564,3 +564,139 @@ fn nonzero_column_runs_split_at_zeros_and_batch_limit() {
     );
     assert_eq!(runs, vec![1..3, 5..8, 8..11, 12..15, 15..16]);
 }
+
+#[test]
+fn centered_cyclic_and_ring_switch_cpu_fallbacks_match_schoolbook() {
+    use crate::arithmetic::ring_switch::relation_a_rows_or_cyclic;
+    use crate::arithmetic::CpuPreparedSetup;
+    use crate::kernels::linear::{centered_cyclic_rows, MultiSliceBPlan};
+    use crate::opaque::{CpuBackend, RingSwitchRelationKernel, RingSwitchRelationView};
+    use crate::AkitaProverSetup;
+    use akita_params::{CommitmentSliceCount, CommitmentSliceGeometry, SetupMatrixCapacity};
+
+    type F = Prime128Offset275;
+    const D: usize = 64;
+    let schoolbook = |mat: &[CyclotomicRing<F, D>], n_rows, rhs: &[CyclotomicRing<F, D>], quot| {
+        let w = rhs.len();
+        (0..n_rows)
+            .map(|row| {
+                rhs.iter()
+                    .enumerate()
+                    .fold(CyclotomicRing::zero(), |mut acc, (j, r)| {
+                        let lhs = &mat[row * w + j];
+                        let cyc = cyclic_product(lhs, r);
+                        acc += if quot {
+                            quotient_from_cyclic_and_negacyclic(&cyc, &(*lhs * *r))
+                        } else {
+                            cyc
+                        };
+                        acc
+                    })
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let (n_a, width) = (2, 96);
+    let flat_rows: Vec<_> = (0..n_a * width)
+        .map(|idx| {
+            CyclotomicRing::from_coefficients(std::array::from_fn(|k| {
+                F::from_i64(((idx * 19 + k * 7) % 101) as i64 - 50)
+            }))
+        })
+        .collect();
+    let flat = FlatMatrix::from_ring_slice(&flat_rows);
+    let slot = prepare_both_transforms(flat.ring_view::<D>(n_a, width).unwrap()).unwrap();
+    for (scale, max_abs) in [(250i32, 250u32), (50_000, 50_000)] {
+        let z: Vec<[i32; D]> = (0..width)
+            .map(|j| {
+                std::array::from_fn(|k| {
+                    let v = ((j * 31 + k * 13) % scale as usize) as i32;
+                    if (j + k) % 2 == 0 {
+                        v
+                    } else {
+                        -v
+                    }
+                })
+            })
+            .collect();
+        let rhs: Vec<_> = z.iter().map(centered_i32_ring).collect();
+        assert_eq!(
+            centered_cyclic_rows::<F, D>(&slot, n_a, &z, None, max_abs)
+                .unwrap()
+                .unwrap(),
+            schoolbook(&flat_rows, n_a, &rhs, false),
+        );
+    }
+
+    let a_width = 12;
+    let setup = AkitaProverSetup::<F>::generate_with_capacity(
+        4,
+        1,
+        SetupMatrixCapacity {
+            num_field_elements: n_a * a_width * D,
+        },
+    )
+    .unwrap();
+    let prepared = CpuPreparedSetup::new(setup.expanded);
+    let setup_rings = prepared
+        .expanded
+        .shared_matrix()
+        .ring_view::<D>(n_a, a_width)
+        .unwrap();
+    let z_small: Vec<[i32; D]> = (0..a_width)
+        .map(|j| std::array::from_fn(|k| ((j * 5 + k * 3) % 17) as i32 - 8))
+        .collect();
+    let z_rings: Vec<_> = z_small.iter().map(centered_i32_ring).collect();
+    let cached_backend = CpuBackend::<F, F>::with_test_ring_switch_cache_limit(usize::MAX).unwrap();
+    let uncached_backend = CpuBackend::<F, F>::with_test_ring_switch_cache_limit(0).unwrap();
+    for (backend, expect_cyclic) in [(&cached_backend, true), (&uncached_backend, false)] {
+        let (rows, is_cyclic) =
+            relation_a_rows_or_cyclic::<F, F, D>(backend, &prepared, &z_small, None, 8, n_a)
+                .unwrap();
+        assert_eq!(is_cyclic, expect_cyclic);
+        assert_eq!(
+            rows,
+            schoolbook(setup_rings.as_slice(), n_a, &z_rings, !expect_cyclic)
+        );
+    }
+
+    let geometry =
+        CommitmentSliceGeometry::try_new(CommitmentSliceCount::TWO, 3, 2, 1, 1, D, D).unwrap();
+    let (phys_n_b, phys_width, planes_per_claim) = (2, geometry.physical_input_width(), 3);
+    let t_hat_planes: Vec<[i8; D]> = (0..2 * planes_per_claim)
+        .map(|p| std::array::from_fn(|k| ((p * 7 + k * 3) % 7) as i8 - 3))
+        .collect();
+    let plan = MultiSliceBPlan {
+        physical_n_b: phys_n_b,
+        geometry: &geometry,
+        planes_per_claim,
+        log_basis_outer: 3,
+    };
+    let b_rings = prepared
+        .expanded
+        .shared_matrix()
+        .ring_view::<D>(phys_n_b, phys_width)
+        .unwrap();
+    let expected_b: Vec<_> = geometry
+        .block_ranges()
+        .iter()
+        .flat_map(|range| {
+            let mut slice_in = vec![CyclotomicRing::zero(); phys_width];
+            for poly in 0..2 {
+                for (dst_off, blk) in range.clone().enumerate() {
+                    slice_in[poly * 2 + dst_off] = CyclotomicRing::from_coefficients(
+                        t_hat_planes[poly * planes_per_claim + blk]
+                            .map(|d| F::from_i64(i64::from(d))),
+                    );
+                }
+            }
+            schoolbook(b_rings.as_slice(), phys_n_b, &slice_in, false)
+        })
+        .collect();
+    for backend in [&cached_backend, &uncached_backend] {
+        let actual = RingSwitchRelationKernel::<RingSwitchRelationView<'_, D>, F, D>::relation_b_multi_slice_cyclic_rows(
+            backend, &prepared, &t_hat_planes, None, &plan,
+        ).unwrap();
+        assert_eq!(actual, expected_b);
+    }
+}

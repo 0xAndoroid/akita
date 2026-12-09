@@ -8,7 +8,8 @@ use akita_prover::backend::*;
 use akita_prover::{PreparedSetupPrefix, SetupPrefixProverRegistry};
 use akita_types::{AkitaSetupDescriptor, Commitment};
 use jolt_poly::UnivariatePoly;
-use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 type Cpu = CpuBackend<F, E>;
 #[derive(Clone)]
@@ -46,29 +47,64 @@ pub(crate) enum Fault {
     Finish,
 }
 
+#[derive(Default)]
+pub(crate) struct SyncFault(Mutex<Fault>);
+
+impl SyncFault {
+    pub(crate) fn get(&self) -> Fault {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn set(&self, fault: Fault) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = fault;
+    }
+}
+
+pub(crate) struct SyncCounter(AtomicUsize);
+
+impl SyncCounter {
+    fn new(value: usize) -> Self {
+        Self(AtomicUsize::new(value))
+    }
+
+    pub(crate) fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn inc(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct PrivateCpu {
     inner: Cpu,
-    pub(crate) fault: Cell<Fault>,
-    pub(crate) admitted: Cell<usize>,
-    pub(crate) finished: Cell<usize>,
-    pub(crate) aborted: Cell<usize>,
-    pub(crate) folds: Cell<usize>,
-    pub(crate) imports: Cell<usize>,
-    pub(crate) exports: Cell<usize>,
-    pub(crate) commitments: Cell<usize>,
+    pub(crate) fault: SyncFault,
+    pub(crate) admitted: SyncCounter,
+    pub(crate) finished: SyncCounter,
+    pub(crate) aborted: SyncCounter,
+    pub(crate) folds: SyncCounter,
+    pub(crate) imports: SyncCounter,
+    pub(crate) exports: SyncCounter,
+    pub(crate) commitments: SyncCounter,
 }
 impl PrivateCpu {
     pub(crate) fn new(inner: Cpu) -> Self {
         Self {
             inner,
-            fault: Cell::default(),
-            admitted: Cell::new(0),
-            finished: Cell::new(0),
-            aborted: Cell::new(0),
-            folds: Cell::new(0),
-            imports: Cell::new(0),
-            exports: Cell::new(0),
-            commitments: Cell::new(0),
+            fault: SyncFault::default(),
+            admitted: SyncCounter::new(0),
+            finished: SyncCounter::new(0),
+            aborted: SyncCounter::new(0),
+            folds: SyncCounter::new(0),
+            imports: SyncCounter::new(0),
+            exports: SyncCounter::new(0),
+            commitments: SyncCounter::new(0),
         }
     }
     fn fail(&self, fault: Fault) -> Result<(), AkitaError> {
@@ -122,12 +158,12 @@ impl ProofScopeConsumer for PrivateCpu {
     fn finish_scope(&self, session: &Self::ProofSessionHandle) -> Result<(), AkitaError> {
         self.fail(Fault::Finish)?;
         self.inner.finish_scope(session)?;
-        self.finished.set(self.finished.get() + 1);
+        self.finished.inc();
         Ok(())
     }
     fn abort_scope_best_effort(&self, session: &Self::ProofSessionHandle) {
         self.inner.abort_scope_best_effort(session);
-        self.aborted.set(self.aborted.get() + 1);
+        self.aborted.inc();
     }
 }
 impl ProverHandleFamily<F, E> for PrivateCpu {
@@ -146,6 +182,7 @@ impl ProverHandleFamily<F, E> for PrivateCpu {
     type WitnessHandle = OwnedWitness;
     type RelationHandle = <Cpu as ProverHandleFamily<F, E>>::RelationHandle;
     type Stage1SessionHandle = <Cpu as ProverHandleFamily<F, E>>::Stage1SessionHandle;
+    type Stage2PreparationHandle = <Cpu as ProverHandleFamily<F, E>>::Stage2PreparationHandle;
     type Stage2SessionHandle = <Cpu as ProverHandleFamily<F, E>>::Stage2SessionHandle;
 }
 impl OpaqueProverConsumer<F, E> for PrivateCpu {}
@@ -161,7 +198,7 @@ impl ProofAdmission<F, E> for PrivateCpu {
         let session = self
             .inner
             .prepare_executor(setup, schedules, plan, layout)?;
-        self.admitted.set(self.admitted.get() + 1);
+        self.admitted.inc();
         Ok(session)
     }
     fn begin_fold(
@@ -171,7 +208,7 @@ impl ProofAdmission<F, E> for PrivateCpu {
     ) -> Result<(), AkitaError> {
         self.fail(Fault::BeginFold)?;
         self.inner.begin_fold(session, requirements)?;
-        self.folds.set(self.folds.get() + 1);
+        self.folds.inc();
         Ok(())
     }
     fn proof_context(
@@ -271,7 +308,7 @@ impl OpaqueWitnessCommitKernel<F, E> for PrivateCpu {
         WitnessCommitmentOutput<F, Self::WitnessHandle, Self::CommitmentMaterialHandle>,
         AkitaError,
     > {
-        self.commitments.set(self.commitments.get() + 1);
+        self.commitments.inc();
         self.inner
             .commit_witness(witness_handle.0, plan)
             .map(|output| {
@@ -352,12 +389,21 @@ impl OpaqueStage1Kernel<F, E> for PrivateCpu {
     }
 }
 impl OpaqueStage2Kernel<F, E> for PrivateCpu {
+    fn prepare_stage2<R: Send>(
+        &self,
+        relation: &RelationWeightRequest<'_, F, E>,
+        linear_terms: &Stage2OpeningDescription<'_, E>,
+        stage1: impl FnOnce() -> R + Send,
+    ) -> (Result<Self::Stage2PreparationHandle, AkitaError>, R) {
+        self.inner.prepare_stage2(relation, linear_terms, stage1)
+    }
     fn begin_stage2(
         &self,
         relation_handle: Self::RelationHandle,
         plan: ValidatedRelationSessionPlan<'_, F, E>,
+        preparation: Self::Stage2PreparationHandle,
     ) -> Result<Self::Stage2SessionHandle, AkitaError> {
-        self.inner.begin_stage2(relation_handle, plan)
+        self.inner.begin_stage2(relation_handle, plan, preparation)
     }
     fn stage2_input_claim(
         &self,
@@ -537,7 +583,7 @@ impl SuccessorExportKernel<F, E> for PrivateCpu {
         material: &Self::CommitmentMaterialHandle,
         plan: &ValidatedSuccessorHandoffPlan<'_, F>,
     ) -> Result<Self::ExportPacket, AkitaError> {
-        self.exports.set(self.exports.get() + 1);
+        self.exports.inc();
         self.fail(Fault::Export)?;
         let export = self
             .inner
@@ -559,7 +605,7 @@ impl SuccessorImportKernel<F, E> for PrivateCpu {
             .inner
             .import_successor(session, plan, packet)?
             .into_parts();
-        self.imports.set(self.imports.get() + 1);
+        self.imports.inc();
         Ok(ImportedSuccessor::new(
             OwnedWitness(witness),
             OwnedMaterial(material),

@@ -1,6 +1,6 @@
 use akita_error::AkitaError;
 use akita_params::{DigitRangePlan, FlatBooleanDomain};
-use jolt_field::{Field, Ring};
+use jolt_field::{solinas::parallel::*, Field, Ring};
 use std::sync::Arc;
 
 use crate::sources::packed_digits::PackedSignedDigits;
@@ -10,9 +10,11 @@ use crate::sources::packed_digits::PackedSignedDigits;
 pub(super) struct RangeImageClass(pub(super) u8);
 
 impl RangeImageClass {
+    #[cfg(test)]
     pub(super) const PADDING: Self = Self(0);
 
     /// Derive the range-image class from a digit emitted by ring-switch decomposition.
+    #[cfg(test)]
     #[inline(always)]
     pub(super) fn from_balanced_digit(digit: i8, class_count: usize) -> Self {
         let class = if digit >= 0 {
@@ -90,23 +92,59 @@ impl CompactDigitSource {
     }
 
     fn ordered_range_class_pairs(digits: &PackedSignedDigits, class_count: u8) -> Arc<[u16]> {
-        let mut digits = digits.iter();
-        std::iter::from_fn(|| {
-            digits.next().map(|digit| {
-                let left = RangeImageClass::from_balanced_digit(digit, usize::from(class_count)).0;
-                let right = digits
-                    .next()
-                    .map(|digit| {
-                        RangeImageClass::from_balanced_digit(digit, usize::from(class_count))
-                    })
-                    .unwrap_or(RangeImageClass::PADDING)
-                    .0;
-                // An i8 digit's class is at most 127; even with a u8 class
-                // count, 127 * 255 + 127 fits u16.
-                u16::from(left) * u16::from(class_count) + u16::from(right)
-            })
-        })
-        .collect()
+        use crate::opaque::sumcheck::{assume_initialized_fold_output, uninitialized_fold_output};
+        use std::mem::MaybeUninit;
+
+        /// Pairs per parallel task: large enough to outweigh Rayon dispatch while
+        /// keeping L3-L6 class-pair extraction well-balanced across workers.
+        const TASK_PAIRS: usize = 1 << 13;
+        const CHUNK_PAIRS: usize = 256;
+        let view = digits.view();
+        let len = view.len();
+        let pair_count = len.div_ceil(2);
+        if pair_count == 0 {
+            return Arc::from([]);
+        }
+        let stride = u16::from(class_count);
+        let fill_chunk = |pair_start: usize, out: &mut [MaybeUninit<u16>]| {
+            let mut decoded = [0i8; CHUNK_PAIRS * 2];
+            let mut offset = 0usize;
+            while offset < out.len() {
+                let chunk_pairs = (out.len() - offset).min(CHUNK_PAIRS);
+                let first_digit = 2 * (pair_start + offset);
+                let avail = len.saturating_sub(first_digit).min(2 * chunk_pairs);
+                if avail > 0 {
+                    view.decode_range(first_digit, &mut decoded[..avail])
+                        .expect("a task's digits lie inside the witness");
+                }
+                if avail < 2 * chunk_pairs {
+                    decoded[avail..2 * chunk_pairs].fill(0);
+                }
+                for k in 0..chunk_pairs {
+                    let dl = decoded[2 * k];
+                    let dr = decoded[2 * k + 1];
+                    // For signed i8: non-negative -> d, negative -> (-d - 1) = !d = d ^ -1.
+                    let left = (dl ^ (dl >> 7)) as u8;
+                    let right = (dr ^ (dr >> 7)) as u8;
+                    debug_assert!(left < class_count && right < class_count);
+                    out[offset + k].write(u16::from(left) * stride + u16::from(right));
+                }
+                offset += chunk_pairs;
+            }
+        };
+
+        let mut pairs = uninitialized_fold_output::<u16>(pair_count);
+        if pair_count < 2 * TASK_PAIRS {
+            fill_chunk(0, &mut pairs);
+        } else {
+            cfg_chunks_mut!(pairs, TASK_PAIRS)
+                .enumerate()
+                .for_each(|(task, chunk)| fill_chunk(task * TASK_PAIRS, chunk));
+        }
+        // SAFETY: `fill_chunk` writes every slot in `0..chunk.len()` for every chunk
+        // partitioning `0..pair_count`.
+        let pairs = unsafe { assume_initialized_fold_output(pairs) };
+        Arc::from(pairs)
     }
 
     pub(super) fn digits(&self) -> PackedSignedDigits {
@@ -205,5 +243,36 @@ mod tests {
         assert_eq!(source.pair_count(), 2);
         assert_eq!(source.ordered_pair_index(0), 1);
         assert_eq!(source.ordered_pair_index(1), 3 * source.class_count());
+    }
+
+    #[test]
+    fn ordered_range_class_pairs_matches_reference_across_tile_boundaries() {
+        let class_count = 8u8;
+        let class_of =
+            |digit: i8| RangeImageClass::from_balanced_digit(digit, usize::from(class_count)).0;
+        // Cover empty, singleton, odd/even, and multi-tile boundaries around
+        // 2 * SINGLE_ROW_TILE_PAIRS (2048) and 2 * TASK_PAIRS (32768).
+        for len in [0usize, 1, 2, 3, 2047, 2048, 2049, 32767, 32768, 32769] {
+            let raw: Vec<i8> = (0..len)
+                .map(|i| ((i as i32 * 7 + 3) % 16 - 8) as i8)
+                .collect();
+            let digits = PackedSignedDigits::from_i8_digits_auto(raw.clone());
+            let actual = CompactDigitSource::ordered_range_class_pairs(&digits, class_count);
+            let expected: Vec<u16> = (0..len.div_ceil(2))
+                .map(|pair| {
+                    let left = class_of(raw[2 * pair]);
+                    let right = raw
+                        .get(2 * pair + 1)
+                        .copied()
+                        .map_or(RangeImageClass::PADDING.0, class_of);
+                    u16::from(left) * u16::from(class_count) + u16::from(right)
+                })
+                .collect();
+            assert_eq!(
+                actual.as_ref(),
+                expected.as_slice(),
+                "mismatch at len={len}"
+            );
+        }
     }
 }

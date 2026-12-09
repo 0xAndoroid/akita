@@ -10,10 +10,12 @@ use crate::opaque::{
 use crate::sources::block_digits::evaluate::{evaluate_and_fold_base, evaluate_and_fold_ring};
 use crate::sources::block_digits::{DigitShape, RingValues};
 use crate::sources::dense::seam_packing_partials;
-use crate::sources::poly_helpers::{element_partitioned_decompose_fold, SignedDigitBasis};
+use crate::sources::poly_helpers::{
+    element_partitioned_decompose_fold_witnesses, SignedDigitBasis,
+};
 use akita_challenges::SparseChallenge;
 use akita_error::{checked, AkitaError};
-use jolt_field::{CanonicalEncoding, ExtField, Field, MulBaseUnreduced};
+use jolt_field::{CanonicalEncoding, ExtField, Field, MulBaseUnreduced, Unreduced};
 use std::ops::Range;
 
 macro_rules! with_source {
@@ -83,17 +85,14 @@ where
             "signed block fold digit count must be nonzero".into(),
         ));
     }
-    Ok(
-        element_partitioned_decompose_fold::<_, D>(source, challenges, ranges, positions, shape)?
-            .into_iter()
-            .map(DecomposeFoldWitness::from_centered_rows)
-            .collect(),
+    element_partitioned_decompose_fold_witnesses::<_, D>(
+        source, challenges, ranges, positions, shape,
     )
 }
 
 impl<F, E, const D: usize> OpeningFoldKernel<SignedBlocks<'_>, F, D> for CpuBackend<F, E>
 where
-    F: Field + CanonicalEncoding,
+    F: Field + CanonicalEncoding + Unreduced,
 {
     fn evaluate_and_fold(
         &self,
@@ -148,7 +147,7 @@ where
 
 impl<F, E, const D: usize> OpeningBatchKernel<Vec<SignedBlocks<'_>>, F, D> for CpuBackend<F, E>
 where
-    F: Field + CanonicalEncoding,
+    F: Field + CanonicalEncoding + Unreduced,
 {
     fn evaluate_and_fold_batch(
         &self,

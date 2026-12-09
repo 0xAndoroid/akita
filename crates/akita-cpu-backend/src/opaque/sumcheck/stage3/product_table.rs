@@ -1,6 +1,14 @@
-use super::utils::{accumulate_left_round, fold_dense_left_round, fold_factor_in_place};
+use super::device::{Stage3ContractCoeffsInput, Stage3ContractIndicesInput, STAGE3_SETUP_DEVICE};
 #[cfg(test)]
-use super::utils::{accumulate_right_round, fold_left_round, fold_right_round, product_claim};
+use super::utils::{
+    accumulate_left_round, accumulate_right_round, fold_left_round, fold_right_round, product_claim,
+};
+use super::utils::{
+    accumulate_left_round_unit, fold_and_accumulate_left_round, fold_dense_left_round,
+    fold_factor_in_place,
+};
+use crate::arithmetic::PinnedSetupMatrix;
+use crate::{as_fp128_slice, cast_fp128_vec};
 use akita_algebra::eq_poly::EqPolynomial;
 use jolt_poly::UnivariatePoly;
 
@@ -8,10 +16,11 @@ use akita_error::{checked, AkitaError};
 use akita_sumcheck::SumcheckKernel;
 use jolt_field::solinas::parallel::*;
 use jolt_field::{Field, MulBaseUnreduced, Ring, Zero};
-use std::sync::Arc;
+use std::any::Any;
+use std::sync::{Arc, OnceLock};
 
 pub(in crate::opaque::sumcheck) enum SetupProductSource<F: Field> {
-    Expanded(Arc<akita_types::AkitaExpandedSetup<F>>),
+    Expanded(Arc<PinnedSetupMatrix<F>>),
     #[cfg(test)]
     Table(Vec<F>),
 }
@@ -19,9 +28,17 @@ pub(in crate::opaque::sumcheck) enum SetupProductSource<F: Field> {
 impl<F: Field> SetupProductSource<F> {
     fn coefficients(&self) -> &[F] {
         match self {
-            Self::Expanded(setup) => setup.shared_matrix().as_field_slice(),
+            Self::Expanded(setup) => setup.expanded.shared_matrix().as_field_slice(),
             #[cfg(test)]
             Self::Table(table) => table,
+        }
+    }
+
+    fn device_cache(&self) -> Option<&OnceLock<Box<dyn Any + Send + Sync>>> {
+        match self {
+            Self::Expanded(setup) => Some(&setup.device_cache),
+            #[cfg(test)]
+            Self::Table(_) => None,
         }
     }
 }
@@ -69,16 +86,63 @@ pub struct SetupProductSumcheck<F: Field, E: Field> {
     weights: Vec<SetupProductWeights<E>>,
     index_table: Vec<E>,
     index_factor: Vec<E>,
+    index_table_scratch: Vec<E>,
+    index_factor_scratch: Vec<E>,
+    cached_index_poly: Option<UnivariatePoly<E>>,
     input_claim: E,
     claim: E,
     round: usize,
     pending: Option<UnivariatePoly<E>>,
 }
 
+fn try_device_contract_coefficients<F: Field + 'static, E: Field + 'static>(
+    source: &SetupProductSource<F>,
+    coefficient_len: usize,
+    required_rows: usize,
+    index_factor: &[E],
+) -> Option<Result<Vec<E>, AkitaError>> {
+    if required_rows == 0 || index_factor.len() < required_rows {
+        return None;
+    }
+    let device = STAGE3_SETUP_DEVICE.get()?;
+    let input = Stage3ContractCoeffsInput {
+        setup_coeffs: as_fp128_slice(source.coefficients())?,
+        device_cache: source.device_cache(),
+        coefficient_len,
+        required_rows,
+        index_weights: as_fp128_slice(&index_factor[..required_rows])?,
+    };
+    // SAFETY: `PinnedSetupMatrix` declares `device_cache` before `expanded`,
+    // so the cached pin is dropped strictly before `setup_coeffs` is freed.
+    Some(unsafe { device.contract_coefficients(&input) }?.map(cast_fp128_vec))
+}
+
+fn try_device_contract_indices<F: Field + 'static, E: Field + 'static>(
+    source: &SetupProductSource<F>,
+    coefficient_len: usize,
+    rows: usize,
+    coefficient_eq: &[E],
+) -> Option<Result<Vec<E>, AkitaError>> {
+    if rows == 0 || coefficient_eq.len() != coefficient_len {
+        return None;
+    }
+    let device = STAGE3_SETUP_DEVICE.get()?;
+    let input = Stage3ContractIndicesInput {
+        setup_coeffs: as_fp128_slice(source.coefficients())?,
+        device_cache: source.device_cache(),
+        coefficient_len,
+        rows,
+        coefficient_eq: as_fp128_slice(coefficient_eq)?,
+    };
+    // SAFETY: `PinnedSetupMatrix` declares `device_cache` before `expanded`,
+    // so the cached pin is dropped strictly before `setup_coeffs` is freed.
+    Some(unsafe { device.contract_indices(&input) }?.map(cast_fp128_vec))
+}
+
 impl<F, E> SetupProductSumcheck<F, E>
 where
-    F: Field,
-    E: Field + Ring + MulBaseUnreduced<F>,
+    F: Field + 'static,
+    E: Field + Ring + MulBaseUnreduced<F> + 'static,
 {
     pub(in crate::opaque::sumcheck) fn new(
         source: SetupProductSource<F>,
@@ -111,12 +175,21 @@ where
                 setup_table_state_elements = (coefficient_len + row_capacity) as u64,
             )
             .entered();
-            contract_setup_coefficients(
-                source.coefficients(),
+            match try_device_contract_coefficients(
+                &source,
                 coefficient_len,
                 required_rows,
-                |index| index_factor[index],
-            )
+                &index_factor,
+            ) {
+                Some(Ok(table)) => table,
+                Some(Err(err)) => return Err(err),
+                None => contract_setup_coefficients(
+                    source.coefficients(),
+                    coefficient_len,
+                    required_rows,
+                    |index| index_factor[index],
+                ),
+            }
         };
         Self::from_prepared(
             source,
@@ -165,6 +238,9 @@ where
             weights,
             index_table: Vec::new(),
             index_factor: Vec::new(),
+            index_table_scratch: Vec::new(),
+            index_factor_scratch: Vec::new(),
+            cached_index_poly: None,
             input_claim,
             claim: input_claim,
             round: 0,
@@ -177,15 +253,18 @@ where
     }
 
     fn compute_round_univariate(&self) -> UnivariatePoly<E> {
+        if let Some(poly) = &self.cached_index_poly {
+            return poly.clone();
+        }
         let (constant, linear, quadratic) = if self.index_table.is_empty() {
             self.terms
                 .iter()
                 .fold((E::zero(), E::zero(), E::zero()), |sum, term| {
-                    let p = accumulate_left_round(&term.table, &term.factor, E::one());
+                    let p = accumulate_left_round_unit(&term.table, &term.factor);
                     (sum.0 + p.0, sum.1 + p.1, sum.2 + p.2)
                 })
         } else {
-            accumulate_left_round(&self.index_table, &self.index_factor, E::one())
+            accumulate_left_round_unit(&self.index_table, &self.index_factor)
         };
         UnivariatePoly::new(vec![constant, linear, quadratic])
     }
@@ -201,71 +280,126 @@ where
                 self.materialize_index_table()?;
             }
         } else {
-            fold_dense_left_round(&mut self.index_table, challenge);
-            fold_factor_in_place(&mut self.index_factor, challenge);
+            let next_poly = fold_and_accumulate_left_round(
+                &self.index_table,
+                &self.index_factor,
+                challenge,
+                &mut self.index_table_scratch,
+                &mut self.index_factor_scratch,
+            );
+            std::mem::swap(&mut self.index_table, &mut self.index_table_scratch);
+            std::mem::swap(&mut self.index_factor, &mut self.index_factor_scratch);
+            self.cached_index_poly =
+                next_poly.map(|(c0, c1, c2)| UnivariatePoly::new(vec![c0, c1, c2]));
         }
         Ok(())
     }
 
     fn materialize_index_table(&mut self) -> Result<(), AkitaError> {
-        let mut combined = vec![E::zero(); self.row_capacity];
-        let mut terms = self.terms.iter();
-        for weights in std::mem::take(&mut self.weights) {
-            match weights {
-                SetupProductWeights::Dense(index) => {
-                    let scale = *terms
-                        .next()
-                        .and_then(|term| term.factor.first())
-                        .ok_or(AkitaError::InvalidProof)?;
-                    if index.len() != combined.len() {
-                        return Err(AkitaError::InvalidProof);
-                    }
-                    for (output, weight) in combined.iter_mut().zip(index) {
-                        *output += scale * weight;
-                    }
-                }
-                weights => {
-                    let factors = match weights {
-                        SetupProductWeights::Retained(factors) => factors,
-                        SetupProductWeights::Regenerate { polynomial, query } => {
-                            query.compile(&polynomial, self.coefficient_len, None)?
-                        }
-                        SetupProductWeights::Dense(_) => return Err(AkitaError::InvalidProof),
-                    };
-                    for factor in factors {
-                        let scale = *terms
-                            .next()
-                            .and_then(|term| term.factor.first())
-                            .ok_or(AkitaError::InvalidProof)?;
-                        if !scale.is_zero() {
-                            factor.add_scaled_index(scale, &mut combined)?;
-                        }
-                    }
-                }
-            }
-        }
-        if terms.next().is_some() {
-            return Err(AkitaError::InvalidProof);
-        }
-        self.terms.clear();
+        let mut taken_weights = std::mem::take(&mut self.weights);
+        let scales: Vec<E> = self
+            .terms
+            .iter()
+            .map(|term| term.factor.first().copied().ok_or(AkitaError::InvalidProof))
+            .collect::<Result<Vec<_>, _>>()?;
+        let row_capacity = self.row_capacity;
+        let coefficient_len = self.coefficient_len;
         let equality = EqPolynomial::evals(&self.coefficient_challenges)?;
-        let _span = tracing::info_span!(
-            "stage3_setup_index_pass",
-            kernel = "rectangular_base_field",
-            source_pass = 2u64,
-            source_rows = self.row_capacity as u64,
-            coefficient_len = self.coefficient_len as u64,
-            base_to_extension_lifts = 0u64,
-            setup_table_state_elements = (self.row_capacity + self.coefficient_len) as u64,
-        )
-        .entered();
-        self.index_table = contract_setup_indices(
-            self.setup.coefficients(),
-            self.coefficient_len,
-            self.row_capacity,
-            &equality,
+        let setup = &self.setup;
+
+        // Overlap index-table contraction (Metal GPU when available) with
+        // combining/scaling the host index weights.
+        let (index_table_res, combined_res) = cfg_join!(
+            || -> Result<Vec<E>, AkitaError> {
+                let _span = tracing::info_span!(
+                    "stage3_setup_index_pass",
+                    kernel = "rectangular_base_field",
+                    source_pass = 2u64,
+                    source_rows = row_capacity as u64,
+                    coefficient_len = coefficient_len as u64,
+                    base_to_extension_lifts = 0u64,
+                    setup_table_state_elements = (row_capacity + coefficient_len) as u64,
+                )
+                .entered();
+                match try_device_contract_indices(setup, coefficient_len, row_capacity, &equality) {
+                    Some(res) => res,
+                    None => Ok(contract_setup_indices(
+                        setup.coefficients(),
+                        coefficient_len,
+                        row_capacity,
+                        &equality,
+                    )),
+                }
+            },
+            || -> Result<Vec<E>, AkitaError> {
+                if taken_weights.len() == 1
+                    && scales.len() == 1
+                    && matches!(taken_weights.first(), Some(SetupProductWeights::Dense(_)))
+                {
+                    if let Some(SetupProductWeights::Dense(mut index)) = taken_weights.pop() {
+                        if index.len() != row_capacity {
+                            return Err(AkitaError::InvalidProof);
+                        }
+                        let scale = scales[0];
+                        if scale.is_zero() {
+                            index.fill(E::zero());
+                        } else if scale != E::one() {
+                            const PAR_SCALE_THRESHOLD: usize = 4096;
+                            if index.len() >= PAR_SCALE_THRESHOLD {
+                                cfg_iter_mut!(index).for_each(|w| *w *= scale);
+                            } else {
+                                for w in &mut index {
+                                    *w *= scale;
+                                }
+                            }
+                        }
+                        return Ok(index);
+                    }
+                }
+                let mut combined = vec![E::zero(); row_capacity];
+                let mut scale_iter = scales.iter().copied();
+                for weights in taken_weights {
+                    match weights {
+                        SetupProductWeights::Dense(index) => {
+                            let scale = scale_iter.next().ok_or(AkitaError::InvalidProof)?;
+                            if index.len() != combined.len() {
+                                return Err(AkitaError::InvalidProof);
+                            }
+                            if !scale.is_zero() {
+                                cfg_iter_mut!(combined)
+                                    .zip(cfg_iter!(index))
+                                    .for_each(|(output, &weight)| *output += scale * weight);
+                            }
+                        }
+                        weights => {
+                            let factors = match weights {
+                                SetupProductWeights::Retained(factors) => factors,
+                                SetupProductWeights::Regenerate { polynomial, query } => {
+                                    query.compile(&polynomial, coefficient_len, None)?
+                                }
+                                SetupProductWeights::Dense(_) => {
+                                    return Err(AkitaError::InvalidProof)
+                                }
+                            };
+                            for factor in factors {
+                                let scale = scale_iter.next().ok_or(AkitaError::InvalidProof)?;
+                                if !scale.is_zero() {
+                                    factor.add_scaled_index(scale, &mut combined)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                if scale_iter.next().is_some() {
+                    return Err(AkitaError::InvalidProof);
+                }
+                Ok(combined)
+            }
         );
-        self.index_factor = combined;
+        self.terms.clear();
+        self.index_table = index_table_res?;
+        self.index_factor = combined_res?;
+        self.cached_index_poly = None;
         Ok(())
     }
 
@@ -283,8 +417,8 @@ where
 
 impl<F, E> SumcheckKernel<E> for SetupProductSumcheck<F, E>
 where
-    F: Field,
-    E: Field + Ring + MulBaseUnreduced<F>,
+    F: Field + 'static,
+    E: Field + Ring + MulBaseUnreduced<F> + 'static,
 {
     fn num_rounds(&self) -> usize {
         self.total_rounds

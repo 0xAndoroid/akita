@@ -1,4 +1,5 @@
 use super::*;
+use crate::page_aligned::ProverDigitBlocks;
 use akita_types::DigitBlocks;
 
 /// Decompose a block of ring elements into signed byte digit planes.
@@ -50,16 +51,10 @@ fn decompose_rows_i8_into<F: Field + CanonicalEncoding, const D: usize>(
         });
 }
 
-/// Project recomposed A-role rows into native role rings and decompose them.
-///
-/// The output order within each block is
-/// `[A row][role subcolumn][digit][role coefficient]`. Skips decomposition for
-/// all-zero blocks and leaves their digit buffers zeroed.
-pub(crate) fn decompose_commit_blocks_into<F, const D_A: usize, const D_ROLE: usize>(
+fn commit_block_sizes<F, const D_A: usize, const D_ROLE: usize>(
     rows: &[&[CyclotomicRing<F, D_A>]],
     num_digits_open: usize,
-    log_basis: u32,
-) -> Result<DigitBlocks, AkitaError>
+) -> Result<Vec<usize>, AkitaError>
 where
     F: Field + CanonicalEncoding,
 {
@@ -69,8 +64,7 @@ where
         )));
     }
     let role_subcolumns = D_A / D_ROLE;
-    let block_sizes: Vec<usize> = rows
-        .iter()
+    rows.iter()
         .map(|&block_rows| {
             block_rows
                 .len()
@@ -87,23 +81,69 @@ where
                     )
                 })
         })
-        .collect::<Result<_, _>>()?;
-    let mut out = DigitBlocks::zeroed(block_sizes, D_ROLE)?;
-    let dst_blocks = out.split_typed_blocks_mut::<D_ROLE>()?;
+        .collect()
+}
+
+fn fill_commit_blocks<F, const D_A: usize, const D_ROLE: usize>(
+    rows: &[&[CyclotomicRing<F, D_A>]],
+    dst_blocks: Vec<&mut [[i8; D_ROLE]]>,
+    num_digits_open: usize,
+    log_basis: u32,
+) where
+    F: Field + CanonicalEncoding,
+{
     let params = BalancedDecomposePow2Params::new(num_digits_open, log_basis);
-    #[cfg(feature = "parallel")]
     cfg_into_iter!(dst_blocks)
         .zip(cfg_iter!(rows))
         .for_each(|(dst, &block_rows)| {
             decompose_commit_block_rows_into(block_rows, dst, &params);
         });
-    #[cfg(not(feature = "parallel"))]
-    dst_blocks
-        .into_iter()
-        .zip(rows.iter())
-        .for_each(|(dst, &block_rows)| {
-            decompose_commit_block_rows_into(block_rows, dst, &params);
-        });
+}
+
+/// Project recomposed A-role rows into native role rings and decompose them.
+///
+/// The output order within each block is
+/// `[A row][role subcolumn][digit][role coefficient]`. Skips decomposition for
+/// all-zero blocks and leaves their digit buffers zeroed.
+pub(crate) fn decompose_commit_blocks_into<F, const D_A: usize, const D_ROLE: usize>(
+    rows: &[&[CyclotomicRing<F, D_A>]],
+    num_digits_open: usize,
+    log_basis: u32,
+) -> Result<DigitBlocks, AkitaError>
+where
+    F: Field + CanonicalEncoding,
+{
+    let mut out = DigitBlocks::zeroed(
+        commit_block_sizes::<F, D_A, D_ROLE>(rows, num_digits_open)?,
+        D_ROLE,
+    )?;
+    fill_commit_blocks(
+        rows,
+        out.split_typed_blocks_mut::<D_ROLE>()?,
+        num_digits_open,
+        log_basis,
+    );
+    Ok(out)
+}
+
+pub(crate) fn decompose_commit_blocks_prover_into<F, const D_A: usize, const D_ROLE: usize>(
+    rows: &[&[CyclotomicRing<F, D_A>]],
+    num_digits_open: usize,
+    log_basis: u32,
+) -> Result<ProverDigitBlocks, AkitaError>
+where
+    F: Field + CanonicalEncoding,
+{
+    let mut out = ProverDigitBlocks::zeroed(
+        commit_block_sizes::<F, D_A, D_ROLE>(rows, num_digits_open)?,
+        D_ROLE,
+    )?;
+    fill_commit_blocks(
+        rows,
+        out.split_typed_blocks_mut::<D_ROLE>()?,
+        num_digits_open,
+        log_basis,
+    );
     Ok(out)
 }
 

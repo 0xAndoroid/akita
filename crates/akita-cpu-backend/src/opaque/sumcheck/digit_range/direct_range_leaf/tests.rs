@@ -65,6 +65,70 @@ fn stage1_new_rejects_malformed_shapes_without_panicking() {
 }
 
 #[test]
+fn fuse_live_prefix_and_compute_round_matches_separate_fold_across_tile_boundaries() {
+    let r = F::from_u64(19);
+    // Test boundary lengths around 0, 1, odd tails, and multi-tile splits
+    // across `2 * SINGLE_ROW_TILE_PAIRS = 2048`.
+    for next_live in [0usize, 1, 2, 3, 2047, 2048, 2049, 4095, 4097] {
+        let prev_live = if next_live == 0 {
+            0
+        } else {
+            2 * next_live - usize::from(next_live % 2 == 1 && next_live > 1)
+        };
+        let num_vars = (next_live.max(1).next_power_of_two().trailing_zeros() as usize).max(2) + 1;
+        let tau: Vec<F> = (0..num_vars)
+            .map(|i| F::from_u64(11 + 13 * i as u64))
+            .collect();
+        let prover = LowBasisRangeCheckProver::<F>::new(
+            packed(&vec![0i8; 1 << num_vars]),
+            &tau,
+            DigitRangePlan::new(8).unwrap(),
+            1,
+            0,
+            num_vars,
+        )
+        .unwrap();
+        let prev_table: Vec<F> = (0..prev_live)
+            .map(|i| F::from_i64(((i as i64 * 5) % 8) - 4))
+            .collect();
+
+        let (fused_out, fused_poly) = prover.fuse_live_prefix_and_compute_round(next_live, |_| {
+            let prev_table = &prev_table;
+            move |entry| {
+                let left = prev_table[2 * entry];
+                let right = prev_table.get(2 * entry + 1).copied().unwrap_or(F::zero());
+                left + r * (right - left)
+            }
+        });
+
+        let expected_out = LowBasisRangeCheckProver::<F>::fold_live_prefix(&prev_table, r);
+        assert_eq!(fused_out.len(), next_live);
+        assert_eq!(
+            fused_out, expected_out,
+            "folded mismatch at next_live={next_live}"
+        );
+
+        let live_pairs = next_live.div_ceil(2);
+        let sums = prover.compute_round_live_prefix(live_pairs, |_| {
+            let expected_out = &expected_out;
+            let range_poly = &prover.range_poly;
+            move |pair, weight, acc| {
+                let left = expected_out[2 * pair];
+                let right = expected_out.get(2 * pair + 1).copied().unwrap_or(F::zero());
+                range_poly.accumulate_entry_terms(acc, left, right - left, weight);
+            }
+        });
+        let expected_poly = prover
+            .range_poly
+            .round_poly_from_sums(&sums, LinearSum::Taylor);
+        assert_eq!(
+            fused_poly, expected_poly,
+            "poly mismatch at next_live={next_live}"
+        );
+    }
+}
+
+#[test]
 fn final_direct_claim_rejects_unfinished_materialized_and_octet_tables() {
     let materialized = LowBasisRangeCheckProver::<F>::new(
         packed(&[1, 1]),
@@ -90,7 +154,7 @@ fn final_direct_claim_rejects_unfinished_materialized_and_octet_tables() {
     .unwrap();
     assert!(matches!(
         octet.final_range_image_eval(), Err(AkitaError::Internal(message))
-            if message == "range image stayed in the octet prefix after the final fold"
+            if message == "range image was not handed off before the final fold"
     ));
 }
 

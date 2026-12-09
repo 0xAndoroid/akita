@@ -2,7 +2,7 @@ use super::prepared_tests::{prepared, D, F};
 use super::CpuBackend;
 use crate::kernels::linear::{
     fused_split_eq_quotients_prover_bounds, mat_vec_mul_ntt_blocks_i8, mat_vec_mul_ntt_digits_i8,
-    mat_vec_mul_ntt_single_i8, mat_vec_mul_ntt_single_i8_cyclic, I8CommitPolicy,
+    mat_vec_mul_ntt_single_i8, mat_vec_mul_ntt_single_i8_cyclic_prover, I8CommitPolicy,
 };
 use crate::opaque::RingSwitchRelationView;
 use crate::opaque::{CyclicRowsComputeBackend, DigitRowsComputeBackend};
@@ -211,9 +211,9 @@ fn cpu_cyclic_digit_rows_match_direct_kernel() {
         .cyclic_digit_rows::<D>(&prepared, 2, &digits, log_basis)
         .expect("backend cyclic digit rows");
     let direct = prepared
-        .with_shared_ntt::<D, _>(
+        .with_shared_cyclic_ntt::<D, _>(
             NttCacheKey::from_matrix_shape(D, 2, digits.len(), NttTransformDomain::Cyclic).unwrap(),
-            |ntt| mat_vec_mul_ntt_single_i8_cyclic(ntt, 2, digits.len(), &digits, log_basis),
+            |ntt| mat_vec_mul_ntt_single_i8_cyclic_prover(ntt, 2, digits.len(), &digits, log_basis),
         )
         .expect("direct cyclic digit rows");
     assert_eq!(via_backend, direct);
@@ -242,7 +242,7 @@ fn cpu_ring_switch_relation_rows_use_distinct_open_and_outer_bases() {
         )
         .expect("backend ring-switch relation rows");
     let direct = prepared
-        .with_shared_ntt::<D, _>(
+        .with_shared_cyclic_ntt::<D, _>(
             NttCacheKey::from_matrix_shape(D, 1, z_segment.len(), NttTransformDomain::Cyclic)
                 .unwrap(),
             |cyclic_ntt| {

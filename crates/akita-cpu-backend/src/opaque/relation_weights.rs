@@ -11,7 +11,7 @@ mod reduced_dense;
 #[path = "relation_weights/setup_columns.rs"]
 mod setup_columns;
 mod stage2;
-pub(crate) use stage2::compile_stage2_weights;
+pub(crate) use stage2::{compile_stage2_weights, CompiledStage2Weights};
 
 pub(crate) enum RelationWeightDescription<E: Field> {
     QuotientFactored(RelationWeightFactorization<E>),
@@ -38,8 +38,10 @@ use akita_types::{
 use compiler::RelationWeightCompilation;
 use jolt_field::solinas::parallel::*;
 use jolt_field::{CanonicalEncoding, ExtField, Field, MulBaseUnreduced, Ring};
+#[cfg(test)]
+use setup_columns::contract_setup_columns;
 use setup_columns::{
-    contract_setup_columns, contract_setup_residue_columns, SetupColumnValues, SetupRows,
+    contract_setup_alpha_columns, contract_setup_residue_columns, SetupColumnValues, SetupRows,
 };
 use sinks::{compile_et_block_range, compile_z_position_range, EtWeightSink, ZWeightSink};
 
@@ -335,54 +337,92 @@ where
         };
         let challenges = group_source.challenges;
         let total_blocks = challenges.len();
-        let challenge_lanes = {
-            let lane_count = akita_error::checked::product([total_blocks, lane_alpha_powers.len()])
-                .ok_or_else(|| {
-                    AkitaError::Internal("relation challenge lane count overflow".into())
-                })?;
-            let mut lanes = Vec::with_capacity(lane_count);
-            for index in 0..total_blocks {
-                let evaluation = challenges.eval_at_pows::<F, E>(index, &group_alpha_pows_a)?;
-                lanes.extend(lane_alpha_powers.iter().map(|&power| evaluation * power));
-            }
-            lanes
-        };
-        let d_setup_accs = if let Some(setup) = compilation.setup_sources.as_ref() {
-            let _span = tracing::info_span!("relation_weight_d_setup_columns").entered();
-            Some(contract_setup_columns(
-                &setup.d,
-                group_plan.rows.d_setup_range.clone(),
-                &compilation.plan.d_row_weights,
-                1,
-                1,
-                |coefficients| {
-                    Ok(vec![MulBaseUnreduced::dot_base(
-                        &group_alpha_pows_d,
-                        coefficients,
-                    )])
+        let lane_stride = lane_alpha_powers.len();
+        let lane_count = akita_error::checked::product([total_blocks, lane_stride])
+            .ok_or_else(|| AkitaError::Internal("relation challenge lane count overflow".into()))?;
+        let ((challenge_lanes, (d_setup_accs, b_setup_accs)), (opening_evaluations, a_setup)) = cfg_join!(
+            || cfg_join!(
+                || -> Result<Vec<E>, AkitaError> {
+                    let mut lanes = vec![E::zero(); lane_count];
+                    if lane_stride != 0 {
+                        cfg_chunks_mut!(&mut lanes, lane_stride)
+                            .enumerate()
+                            .try_for_each(|(index, dst)| -> Result<(), AkitaError> {
+                                let evaluation =
+                                    challenges.eval_at_pows::<F, E>(index, &group_alpha_pows_a)?;
+                                for (slot, &power) in dst.iter_mut().zip(&lane_alpha_powers) {
+                                    *slot = evaluation * power;
+                                }
+                                Ok(())
+                            })?;
+                    }
+                    Ok(lanes)
                 },
-            )?)
-        } else {
-            None
-        };
-        let b_setup_accs = if let Some(group_setup) = group_setup {
-            let _span = tracing::info_span!("relation_weight_b_setup_columns").entered();
-            Some(contract_setup_columns(
-                &group_setup.b,
-                0..group_plan.witness.b_width,
-                &group_plan.rows.b_setup_row_weights,
-                group_plan.witness.slice_count,
-                1,
-                |coefficients| {
-                    Ok(vec![MulBaseUnreduced::dot_base(
-                        &group_alpha_pows_b,
-                        coefficients,
-                    )])
+                || cfg_join!(
+                    || -> Result<Option<SetupColumnValues<E>>, AkitaError> {
+                        if let Some(setup) = compilation.setup_sources.as_ref() {
+                            let _span =
+                                tracing::info_span!("relation_weight_d_setup_columns").entered();
+                            Ok(Some(contract_setup_alpha_columns(
+                                &setup.d,
+                                group_plan.rows.d_setup_range.clone(),
+                                &compilation.plan.d_row_weights,
+                                1,
+                                &group_alpha_pows_d,
+                            )?))
+                        } else {
+                            Ok(None)
+                        }
+                    },
+                    || -> Result<Option<SetupColumnValues<E>>, AkitaError> {
+                        if let Some(group_setup) = group_setup {
+                            let _span =
+                                tracing::info_span!("relation_weight_b_setup_columns").entered();
+                            Ok(Some(contract_setup_alpha_columns(
+                                &group_setup.b,
+                                0..group_plan.witness.b_width,
+                                &group_plan.rows.b_setup_row_weights,
+                                group_plan.witness.slice_count,
+                                &group_alpha_pows_b,
+                            )?))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                )
+            ),
+            || cfg_join!(
+                || -> Result<Vec<E>, AkitaError> {
+                    if let Some(point) = ring_multiplier_point {
+                        cfg_into_iter!(0..group_plan.witness.num_positions)
+                            .map(|position| {
+                                point.eval_position_at::<E>(position, &group_alpha_pows_a)
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    } else {
+                        Ok(vec![E::zero(); group_plan.witness.num_positions])
+                    }
                 },
-            )?)
-        } else {
-            None
-        };
+                || -> Result<Option<SetupColumnValues<E>>, AkitaError> {
+                    group_setup
+                        .map(|group_setup| {
+                            contract_setup_alpha_columns(
+                                &group_setup.a,
+                                0..group_plan.witness.inner_width,
+                                &group_plan.rows.a_setup_row_weights,
+                                1,
+                                &group_alpha_pows_a,
+                            )
+                        })
+                        .transpose()
+                }
+            )
+        );
+        let challenge_lanes = challenge_lanes?;
+        let d_setup_accs = d_setup_accs?;
+        let b_setup_accs = b_setup_accs?;
+        let opening_evaluations = opening_evaluations?;
+        let a_setup = a_setup?;
 
         scatter_et(
             group_plan,
@@ -410,30 +450,6 @@ where
         // The first term is the opening row. The second term is the A-row setup
         // contribution. A is already digit-domain, so the A-row setup term does
         // not multiply by G_commit.
-        let opening_evaluations = if let Some(point) = ring_multiplier_point {
-            (0..group_plan.witness.num_positions)
-                .map(|position| point.eval_position_at::<E>(position, &group_alpha_pows_a))
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            vec![E::zero(); group_plan.witness.num_positions]
-        };
-        let a_setup = group_setup
-            .map(|group_setup| {
-                contract_setup_columns(
-                    &group_setup.a,
-                    0..group_plan.witness.inner_width,
-                    &group_plan.rows.a_setup_row_weights,
-                    1,
-                    1,
-                    |coefficients| {
-                        Ok(vec![MulBaseUnreduced::dot_base(
-                            &group_alpha_pows_a,
-                            coefficients,
-                        )])
-                    },
-                )
-            })
-            .transpose()?;
         scatter_z(
             group_plan,
             &compilation.witness_layout,

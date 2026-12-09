@@ -24,6 +24,7 @@ mod kernel_tests;
 mod prepared;
 #[cfg(test)]
 mod prepared_tests;
+pub(crate) mod prover_cyclic_cache;
 pub(crate) mod requirements;
 pub(crate) mod ring_switch;
 pub(crate) mod ring_switch_relation;
@@ -41,7 +42,10 @@ pub(crate) use commitment_stage::{CpuInnerCommitOperation, CpuOuterCommitOperati
 pub(crate) use compression_stage::CpuCompressionOperation;
 pub(crate) use field_reduction::tensor_pack_recursive_witness;
 pub use prepared::CpuPreparedSetup;
-pub use prepared::{PreparedCrtNttProfile, PreparedNttCacheMetric};
+pub(crate) use prepared::PinnedSetupMatrix;
+pub use prepared::{PreparedCrtNttProfile, PreparedNttCacheMetric, PublicMatrixTransforms};
+pub(crate) use prover_cyclic_cache::CyclicNttBaseView;
+pub use prover_cyclic_cache::CyclicNttSlot;
 pub(crate) use requirements::{
     NttExecutionRequirements, NttOperationCluster, RoutedNttRequirement,
 };

@@ -235,6 +235,10 @@ where
                 let mut preview_state = grinding.preview_fold_response(site, nonce)?;
                 let work = preview_state.take_work()?;
                 let mut preview = PreviewFoldDraw::new(&mut preview_state);
+                // Every group's challenges come from the preview alone, so
+                // they are drawn first and the probes then run side by side:
+                // a group folded on the host overlaps one bound by a device.
+                let mut drawn = Vec::with_capacity(groups.len());
                 for prepared_group in groups {
                     let group = &prepared_group.input;
                     let Some(challenges) = draw_group_fold_challenges::<F, E, _>(
@@ -253,13 +257,26 @@ where
                             )
                         })
                         .transpose()?;
+                    drawn.push((prepared_group, challenges, ranges));
+                }
+                type DrawnFoldGroup<'a, 'b, H> = (
+                    &'a PreparedFoldGrindGroup<'b, H>,
+                    GroupFoldChallenges,
+                    Option<Vec<core::ops::Range<usize>>>,
+                );
+                let probe = |(prepared_group, challenges, ranges): &DrawnFoldGroup<
+                    '_,
+                    '_,
+                    B::PreparedOpeningHandle,
+                >| {
+                    let group = &prepared_group.input;
                     let geometry = ranges
                         .as_deref()
                         .map_or(FoldProbeGeometry::Sparse, |chunk_ranges| {
                             FoldProbeGeometry::SparseChunked { chunk_ranges }
                         });
                     let context = opening_ctx.for_group(group.group_index);
-                    let outcome = akita_params::dispatch_for_field!(
+                    akita_params::dispatch_for_field!(
                         ProtocolDispatchSlot::Role(RingRole::Inner),
                         F,
                         group.params.inner_commit_matrix_params().ring_dimension(),
@@ -281,8 +298,36 @@ where
                                 &plan,
                             )
                         }
-                    )?;
-                    let output = match outcome {
+                    )
+                };
+                let outcomes = std::thread::scope(|scope| {
+                    let (last, beside) = match drawn.split_last() {
+                        Some(split) => split,
+                        None => return Vec::new(),
+                    };
+                    let beside = beside
+                        .iter()
+                        .map(|group| scope.spawn(|| probe(group)))
+                        .collect::<Vec<_>>();
+                    let last = probe(last);
+                    let mut panic_payload = None;
+                    let mut results = Vec::with_capacity(beside.len() + 1);
+                    for handle in beside {
+                        match handle.join() {
+                            Ok(res) => results.push(res),
+                            Err(payload) => {
+                                panic_payload.get_or_insert(payload);
+                            }
+                        }
+                    }
+                    if let Some(payload) = panic_payload {
+                        std::panic::resume_unwind(payload);
+                    }
+                    results.push(last);
+                    results
+                });
+                for ((_, challenges, _), outcome) in drawn.into_iter().zip(outcomes) {
+                    let output = match outcome? {
                         FoldProbeOutcome::Rejected => return Ok(None),
                         FoldProbeOutcome::Accepted {
                             fold_handle,

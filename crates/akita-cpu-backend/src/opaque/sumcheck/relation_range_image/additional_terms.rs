@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use std::mem;
 use std::ops::Range;
 
+use super::{PrefixDevice, ProductSum, RoundMessage};
 use crate::opaque::sumcheck::sum_partials;
 use crate::sources::packed_digits::{PackedSignedDigitView, PackedSignedDigits};
 
@@ -322,16 +323,39 @@ impl<E: Field + Ring> AdditionalRelationTerms<E> {
         let bound_weights =
             EqPolynomial::evals(bound).expect("compact prefix binds few coefficient challenges");
         let stride = bound_weights.len();
-        self.round_message_with(|index| {
-            bound_weights
-                .iter()
-                .enumerate()
-                .fold(E::zero(), |sum, (offset, &weight)| {
-                    compact_witness
-                        .get(index * stride + offset)
-                        .map_or(sum, |value| sum + weight * E::from_i64(i64::from(value)))
-                })
-        })
+        let witness_len = compact_witness.len();
+        if stride <= 64 {
+            self.round_message_with(|index| {
+                let base = index * stride;
+                let avail = witness_len.saturating_sub(base).min(stride);
+                if avail == 0 {
+                    return E::zero();
+                }
+                let mut decoded = [0i8; 64];
+                compact_witness
+                    .decode_range(base, &mut decoded[..avail])
+                    .expect("validated compact witness range");
+                let mut acc = [E::SmallProduct::zero(); 2];
+                for offset in 0..avail {
+                    let digit = i64::from(decoded[offset]);
+                    if digit != 0 {
+                        super::accum_small_signed(&mut acc, 0, bound_weights[offset], digit);
+                    }
+                }
+                reduce_signed_accum::<E>(acc[0], acc[1])
+            })
+        } else {
+            self.round_message_with(|index| {
+                bound_weights
+                    .iter()
+                    .enumerate()
+                    .fold(E::zero(), |sum, (offset, &weight)| {
+                        compact_witness
+                            .get(index * stride + offset)
+                            .map_or(sum, |value| sum + weight * E::from_i64(i64::from(value)))
+                    })
+            })
+        }
     }
 
     /// First-round specialization while the witness is still packed signed digits.
@@ -397,6 +421,60 @@ impl<E: Field + Ring> AdditionalRelationTerms<E> {
         E: Unreduced,
     {
         self.round_message_with(|index| folded_witness.get(index).copied().unwrap_or_else(E::zero))
+    }
+
+    #[tracing::instrument(skip_all, name = "additional_relation_round")]
+    pub(super) fn round_message_from_device(
+        &self,
+        device: &mut dyn PrefixDevice<E>,
+    ) -> Result<Option<RoundMessage<E>>, AkitaError>
+    where
+        E: Unreduced,
+    {
+        let mut indices = Vec::with_capacity(self.weights.len() * 2);
+        for (parent, _, _) in parent_pairs(&self.weights) {
+            indices.push(2 * parent);
+            indices.push(2 * parent + 1);
+        }
+        let mut gathered = Vec::with_capacity(indices.len());
+        if !device.gather_lane_witness(&indices, &mut gathered)? {
+            return Ok(None);
+        }
+        if gathered.len() != indices.len() {
+            return Err(AkitaError::Internal(format!(
+                "device lane gather returned {} entries for {} indices",
+                gathered.len(),
+                indices.len(),
+            )));
+        }
+        let mut coefficients = [ProductSum::<E>::zero(); 3];
+        for ((_, linear, binary), pair) in parent_pairs(&self.weights).zip(gathered.chunks_exact(2))
+        {
+            let w0 = pair[0];
+            let w1 = pair[1];
+            let dw = w1 - w0;
+            let d_linear = linear[1] - linear[0];
+            coefficients[0].add(w1, linear[1]);
+            coefficients[1].add(dw, d_linear);
+            if !binary[0].is_zero() || !binary[1].is_zero() {
+                let witness_square_at_one = w1.square() + w1;
+                let witness_square_linear = dw * (w0 + w0 + E::one());
+                let witness_square_quadratic = dw.square();
+                let batched_binary = self.binary_batching * binary[0];
+                let batched_binary_at_one = self.binary_batching * binary[1];
+                let batched_binary_delta = self.binary_batching * (binary[1] - binary[0]);
+                coefficients[0].add(batched_binary_at_one, witness_square_at_one);
+                coefficients[1].add(batched_binary, witness_square_quadratic);
+                coefficients[1].add(batched_binary_delta, witness_square_linear);
+                coefficients[2].add(batched_binary_delta, witness_square_quadratic);
+            }
+        }
+        let totals = coefficients.map(ProductSum::finish);
+        Ok(Some(RoundMessage {
+            at_one: totals[0],
+            quadratic: totals[1],
+            cubic: totals[2],
+        }))
     }
 
     /// Fold every parent's two children by `challenge`, dropping zero parents.

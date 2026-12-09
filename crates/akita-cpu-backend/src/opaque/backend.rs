@@ -1,19 +1,33 @@
 //! CPU backend ownership, setup identity, and proof-session lifecycle.
 
-use crate::arithmetic::CpuPreparedSetup;
+use crate::arithmetic::{CpuPreparedSetup, PublicMatrixTransforms};
 use crate::commitment::shared_inner::InnerRowPool;
 use crate::opaque::owned_prefix::CachedSetupPrefix;
+use crate::opaque::sumcheck::digit_range::RangeDeviceFactory;
+use crate::opaque::sumcheck::relation_range_image::PrefixDeviceFactory;
 use crate::opaque::{BackendIdentity, CpuProofSessionHandle, OperationBinding};
 use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
 use akita_error::AkitaError;
 use akita_params::{FoldSchedule, OpeningClaimsLayout, SetupPrefixSlotId};
 use akita_prover::backend::ProofContext;
 use akita_serialization::Valid;
-use akita_types::AkitaExpandedSetup;
+use akita_types::{AkitaExpandedSetup, AkitaSetupSeed};
 use core::marker::PhantomData;
 use jolt_field::{CanonicalEncoding, Field};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::any::Any;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+
+struct BackendStageDevices {
+    identity: Weak<BackendIdentity>,
+    range_device: Option<Box<dyn Any + Send + Sync>>,
+    prefix_device: Option<Box<dyn Any + Send + Sync>>,
+}
+
+fn stage_device_registry() -> &'static Mutex<HashMap<u64, BackendStageDevices>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<u64, BackendStageDevices>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 pub(super) struct SetupPrefixCache<T> {
     entries: Mutex<BTreeMap<SetupPrefixSlotId, Arc<T>>>,
@@ -144,6 +158,71 @@ impl<F: Field, E> CpuBackend<F, E> {
         })
     }
 
+    fn offer_stage_device(&self, set: impl FnOnce(&mut BackendStageDevices)) {
+        let mut guard = stage_device_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|_, entry| entry.identity.strong_count() > 0);
+        let entry =
+            guard
+                .entry(self.identity.backend_id())
+                .or_insert_with(|| BackendStageDevices {
+                    identity: Arc::downgrade(&self.identity),
+                    range_device: None,
+                    prefix_device: None,
+                });
+        set(entry);
+    }
+
+    fn stage_device<T: Copy + 'static>(
+        &self,
+        get: impl FnOnce(&BackendStageDevices) -> Option<&(dyn Any + Send + Sync)>,
+    ) -> Option<T> {
+        let guard = stage_device_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.get(&self.identity.backend_id())?;
+        entry
+            .identity
+            .ptr_eq(&Arc::downgrade(&self.identity))
+            .then(|| get(entry)?.downcast_ref::<T>().copied())
+            .flatten()
+    }
+
+    /// Installs the optional direct digit-range device for this backend.
+    pub fn offer_range_device(&self, factory: RangeDeviceFactory<E>)
+    where
+        E: 'static,
+    {
+        self.offer_stage_device(|entry| {
+            entry.range_device.get_or_insert_with(|| Box::new(factory));
+        });
+    }
+
+    /// Installs the optional compact relation-prefix device for this backend.
+    pub fn offer_prefix_device(&self, factory: PrefixDeviceFactory<E>)
+    where
+        E: 'static,
+    {
+        self.offer_stage_device(|entry| {
+            entry.prefix_device.get_or_insert_with(|| Box::new(factory));
+        });
+    }
+
+    pub(super) fn range_device(&self) -> Option<RangeDeviceFactory<E>>
+    where
+        E: 'static,
+    {
+        self.stage_device(|entry| entry.range_device.as_deref())
+    }
+
+    pub(super) fn prefix_device(&self) -> Option<PrefixDeviceFactory<E>>
+    where
+        E: 'static,
+    {
+        self.stage_device(|entry| entry.prefix_device.as_deref())
+    }
+
     #[cfg(test)]
     pub(crate) fn setup_prefix_cache_len(&self) -> Result<usize, AkitaError> {
         self.setup_prefix_cache.len()
@@ -249,6 +328,62 @@ impl<F: Field, E> CpuBackend<F, E> {
         self.validate_binding(&next)?;
         Ok(next)
     }
+    pub fn prewarm_shared_ntt(&self, ring_d: usize) -> Result<(), AkitaError>
+    where
+        F: CanonicalEncoding,
+    {
+        self.prepared()?.prewarm_shared_ntt(ring_d)
+    }
+
+    pub fn prewarm_shared_ntt_prefix(
+        &self,
+        ring_d: usize,
+        domain: akita_types::NttTransformDomain,
+        max_elements: usize,
+    ) -> Result<(), AkitaError>
+    where
+        F: CanonicalEncoding,
+    {
+        self.prepared()?
+            .prewarm_shared_ntt_prefix(ring_d, domain, max_elements)
+    }
+
+    pub fn prewarm_digit_mat_vec_device(
+        &self,
+        ring_d: usize,
+        max_elements: usize,
+    ) -> Result<(), AkitaError>
+    where
+        F: CanonicalEncoding,
+    {
+        self.prepared()?
+            .prewarm_digit_mat_vec_device(ring_d, max_elements)
+    }
+
+    pub fn snapshot_public_matrix_transforms_with_seed_key(
+        &self,
+        previous: Option<PublicMatrixTransforms<F>>,
+        current_seed_key: Option<(AkitaSetupSeed, usize)>,
+    ) -> Result<PublicMatrixTransforms<F>, AkitaError>
+    where
+        F: CanonicalEncoding,
+    {
+        self.prepared()?
+            .snapshot_public_matrix_transforms_with_seed_key(previous, current_seed_key)
+    }
+
+    pub fn reuse_public_matrix_transforms_verified_with_seed_key(
+        &self,
+        previous: &mut PublicMatrixTransforms<F>,
+        current_seed_key: Option<(&AkitaSetupSeed, usize)>,
+    ) -> Result<bool, AkitaError>
+    where
+        F: CanonicalEncoding,
+    {
+        self.prepared()?
+            .reuse_public_matrix_transforms_verified_with_seed_key(previous, current_seed_key)
+    }
+
     /// Release idle shared setup transforms. Active operations retain their resources.
     pub fn trim_caches(&self) -> Result<usize, AkitaError>
     where
@@ -304,5 +439,53 @@ impl<F: Field, E> CpuBackend<F, E> {
             setup_prefix_inner_rows: InnerRowPool::default(),
             extension: PhantomData,
         })
+    }
+}
+
+#[cfg(test)]
+mod stage_device_tests {
+    use super::*;
+    use crate::opaque::sumcheck::digit_range::RangeDevice;
+    use crate::opaque::sumcheck::relation_range_image::PrefixDevice;
+    use crate::sources::packed_digits::PackedDigitsBacking;
+    use jolt_field::Prime64Offset59;
+
+    type F = Prime64Offset59;
+
+    fn dummy_range_factory(
+        _backing: PackedDigitsBacking<'_>,
+        _live_digits: usize,
+    ) -> Result<Option<Box<dyn RangeDevice<F>>>, AkitaError> {
+        Ok(None)
+    }
+
+    fn dummy_prefix_factory(
+        _backing: PackedDigitsBacking<'_>,
+        _live_digits: usize,
+        _coefficient_bits: usize,
+    ) -> Result<Option<Box<dyn PrefixDevice<F>>>, AkitaError> {
+        Ok(None)
+    }
+
+    #[test]
+    fn stage_device_side_table_isolates_backends_and_prunes_on_drop() {
+        let a = CpuBackend::<F, F>::for_arithmetic_tests();
+        let b = CpuBackend::<F, F>::for_arithmetic_tests();
+        assert!(a.range_device().is_none());
+        assert!(a.prefix_device().is_none());
+        assert!(b.range_device().is_none());
+        assert!(b.prefix_device().is_none());
+
+        a.offer_range_device(dummy_range_factory);
+        a.offer_prefix_device(dummy_prefix_factory);
+        assert!(a.range_device().is_some());
+        assert!(a.prefix_device().is_some());
+        assert!(b.range_device().is_none());
+        assert!(b.prefix_device().is_none());
+
+        let a_id = a.identity.backend_id();
+        drop(a);
+        b.offer_range_device(dummy_range_factory);
+        assert!(!stage_device_registry().lock().unwrap().contains_key(&a_id));
     }
 }

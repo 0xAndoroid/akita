@@ -21,20 +21,31 @@ pub(crate) fn digit_relation_matrix_extent(
 /// cached route than reconstructing both products through the general fused
 /// B/A machinery.
 pub(crate) fn digit_relation_rows_cached_prover_bounds<
+    'a,
     F: Field + CanonicalEncoding,
     const D: usize,
 >(
     negacyclic_slot: &PreparedNttCache<D>,
-    cyclic_slot: &PreparedNttCache<D>,
+    cyclic_slot: impl Into<CyclicNttSlot<'a, D>>,
     num_rows: usize,
     digits: &[[i8; D]],
     log_basis: u32,
 ) -> Result<DigitRelationRows<F, D>, AkitaError> {
-    let negacyclic =
-        mat_vec_mul_ntt_single_i8(negacyclic_slot, num_rows, digits.len(), digits, log_basis)?;
-    let cyclic =
-        mat_vec_mul_ntt_single_i8_cyclic(cyclic_slot, num_rows, digits.len(), digits, log_basis)?;
-    Ok(DigitRelationRows { negacyclic, cyclic })
+    let cyclic_slot = cyclic_slot.into();
+    let (negacyclic, cyclic) = cfg_join!(
+        || mat_vec_mul_ntt_single_i8(negacyclic_slot, num_rows, digits.len(), digits, log_basis),
+        || mat_vec_mul_ntt_single_i8_cyclic_prover(
+            cyclic_slot,
+            num_rows,
+            digits.len(),
+            digits,
+            log_basis
+        )
+    );
+    Ok(DigitRelationRows {
+        negacyclic: negacyclic?,
+        cyclic: cyclic?,
+    })
 }
 
 /// Stream the D-role matrix once and evaluate both transform-domain products.
@@ -62,7 +73,7 @@ pub(crate) fn digit_relation_rows_streamed_prover_bounds<
         )));
     }
     let digit_abs_bound = balanced_digit_abs_bound(log_basis);
-    if !digit_rows_within_digit_bound::<D>(digits, width, digit_abs_bound) {
+    if !digit_rows_within_digit_bound_parallel::<D>(digits, width, digit_abs_bound) {
         return Err(AkitaError::InvalidInput(
             "D-role digits exceed the configured opening basis".into(),
         ));

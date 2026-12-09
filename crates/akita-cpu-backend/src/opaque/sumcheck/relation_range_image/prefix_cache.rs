@@ -45,6 +45,23 @@ pub(super) struct Stage2PrefixCache<E: Field> {
 }
 
 impl<E: Field + Unreduced> Stage2PrefixCache<E> {
+    /// Build the grid directly from the nine `{0, 1, Infinity}^2` norm sums.
+    pub(super) fn from_norm_grid(
+        grid: [E; STAGE2_PREFIX_POINT_COUNT],
+        tau0: E,
+        tau1: E,
+        batching_coeff: E,
+    ) -> Self {
+        Self {
+            norm_x_row_coeffs: std::array::from_fn(|y| {
+                quadratic_coeffs_from_01_inf(grid[y], grid[3 + y], grid[6 + y])
+            }),
+            tau0,
+            tau1,
+            batching_coeff,
+        }
+    }
+
     /// Build the grid from the equality weight of every quad digit class.
     ///
     /// Class `d0 | d1 << bits | d2 << 2 bits | d3 << 3 bits` holds quads whose
@@ -83,14 +100,7 @@ impl<E: Field + Unreduced> Stage2PrefixCache<E> {
         }
         let grid: [E; STAGE2_PREFIX_POINT_COUNT] =
             std::array::from_fn(|point| reduce_signed_accum::<E>(pos[point], neg[point]));
-        Ok(Self {
-            norm_x_row_coeffs: std::array::from_fn(|y| {
-                quadratic_coeffs_from_01_inf(grid[y], grid[3 + y], grid[6 + y])
-            }),
-            tau0,
-            tau1,
-            batching_coeff,
-        })
+        Ok(Self::from_norm_grid(grid, tau0, tau1, batching_coeff))
     }
 }
 

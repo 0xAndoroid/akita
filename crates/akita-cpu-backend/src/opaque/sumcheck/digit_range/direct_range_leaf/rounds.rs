@@ -2,7 +2,19 @@ use super::*;
 use jolt_poly::OmittedConstantPoly;
 
 impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
-    pub(super) fn compute_current_round_eq_poly_from_state(&mut self) -> OmittedConstantPoly<E> {
+    pub(in crate::opaque::sumcheck::digit_range) fn round_polynomial(
+        &mut self,
+    ) -> Result<OmittedConstantPoly<E>, AkitaError> {
+        if let Some(poly) = self.cached_round_poly.take() {
+            Ok(poly)
+        } else {
+            self.compute_current_round_eq_poly_from_state()
+        }
+    }
+
+    fn compute_current_round_eq_poly_from_state(
+        &mut self,
+    ) -> Result<OmittedConstantPoly<E>, AkitaError> {
         let kernel = self.round_kernel(self.rounds_completed);
         let rounds_completed = self.rounds_completed;
         let phase = match kernel {
@@ -22,7 +34,7 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
         );
         let poly = match (&mut storage, kernel) {
             (LowBasisRangeImageStorage::OctetPrefix(prefix), _) => {
-                self.compute_octet_prefix_round(&*prefix)
+                self.compute_octet_prefix_round(prefix)?
             }
             (LowBasisRangeImageStorage::Materialized(range_image), RoundKernel::LivePrefix) => {
                 let range_image = range_image.as_slice();
@@ -46,9 +58,14 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
                     |j| (range_image[2 * j], range_image[2 * j + 1]),
                 )
             }
+            (LowBasisRangeImageStorage::Device(_), _) => {
+                return Err(AkitaError::Internal(
+                    "range device did not cache its next round".into(),
+                ));
+            }
         };
         self.range_image = storage;
-        poly
+        Ok(poly)
     }
 }
 
@@ -73,15 +90,22 @@ impl<E: Field + Ring + Unreduced + Fold> EqFactoredSumcheckInstanceProver<E>
 
     fn compute_round_eq_factored(&mut self, round: usize, _claim: E) -> OmittedConstantPoly<E> {
         debug_assert_eq!(round, self.rounds_completed);
-        if let Some(poly) = self.cached_round_poly.take() {
-            poly
-        } else {
-            self.compute_current_round_eq_poly_from_state()
-        }
+        self.round_polynomial()
+            .expect("standalone range prover has no device")
     }
 
     fn ingest_challenge(&mut self, round: usize, r: E) {
         debug_assert_eq!(round, self.rounds_completed);
+        self.bind_challenge(r)
+            .expect("standalone range prover has no device");
+    }
+}
+
+impl<E: Field + Ring + Unreduced + Fold> LowBasisRangeCheckProver<E> {
+    pub(in crate::opaque::sumcheck::digit_range) fn bind_challenge(
+        &mut self,
+        r: E,
+    ) -> Result<(), AkitaError> {
         let _span = tracing::info_span!(
             "digit_range_direct_leaf_fold",
             round = self.rounds_completed
@@ -95,7 +119,7 @@ impl<E: Field + Ring + Unreduced + Fold> EqFactoredSumcheckInstanceProver<E>
         );
         self.range_image = match storage {
             LowBasisRangeImageStorage::OctetPrefix(prefix) => {
-                self.ingest_octet_prefix_challenge(prefix, r)
+                self.ingest_octet_prefix_challenge(prefix, r)?
             }
             LowBasisRangeImageStorage::Materialized(table) => {
                 LowBasisRangeImageStorage::Materialized(self.ingest_generic_challenge(
@@ -105,6 +129,35 @@ impl<E: Field + Ring + Unreduced + Fold> EqFactoredSumcheckInstanceProver<E>
                     next_kernel,
                 ))
             }
+            LowBasisRangeImageStorage::Device(mut device) => {
+                let (first, second) = self
+                    .split_eq
+                    .remaining_eq_tables_after(1)
+                    .ok_or_else(|| AkitaError::Internal("range device has no next round".into()))?;
+                if let Some(sums) = device.round(RangeDeviceRound::Bind(r), first, second)? {
+                    self.split_eq.bind(r);
+                    self.cached_round_poly = Some(
+                        self.range_poly
+                            .round_poly_from_reduced(sums, LinearSum::Taylor),
+                    );
+                    let next_round = self.rounds_completed + 1;
+                    if next_round >= LAST_DEVICE_ROUND
+                        || next_round + 1 >= self.num_vars
+                        || device.live_entries() <= HOST_TAIL_ENTRIES
+                    {
+                        LowBasisRangeImageStorage::Materialized(device.into_values()?)
+                    } else {
+                        LowBasisRangeImageStorage::Device(device)
+                    }
+                } else {
+                    LowBasisRangeImageStorage::Materialized(self.ingest_generic_challenge(
+                        device.into_values()?,
+                        r,
+                        current_kernel,
+                        next_kernel,
+                    ))
+                }
+            }
         };
         if self.in_x_phase() {
             self.live_x_cols = self.live_x_cols.div_ceil(2);
@@ -112,15 +165,14 @@ impl<E: Field + Ring + Unreduced + Fold> EqFactoredSumcheckInstanceProver<E>
         self.rounds_completed += 1;
         if self.rounds_completed < self.num_vars {
             if self.cached_round_poly.is_none() {
-                self.cached_round_poly = Some(self.compute_current_round_eq_poly_from_state());
+                self.cached_round_poly = Some(self.compute_current_round_eq_poly_from_state()?);
             }
         } else {
             self.cached_round_poly = None;
         }
+        Ok(())
     }
-}
 
-impl<E: Field + Ring + Unreduced + Fold> LowBasisRangeCheckProver<E> {
     fn ingest_generic_challenge(
         &mut self,
         mut range_image: Vec<E>,

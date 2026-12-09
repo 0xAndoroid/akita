@@ -297,18 +297,21 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
         coeff_count: usize,
         r: E,
     ) -> Vec<E> {
+        use crate::opaque::sumcheck::{assume_initialized_fold_output, uninitialized_fold_output};
+        use std::mem::MaybeUninit;
+
         debug_assert!(coeff_count.is_power_of_two());
         debug_assert!(coeff_count >= 2);
         let next_coeff_count = coeff_count >> 1;
-        let mut out = vec![E::zero(); live_lane_count * next_coeff_count];
-        let fold_lane = |(lane, lane_out): (usize, &mut [E])| {
+        let mut out = uninitialized_fold_output::<E>(live_lane_count * next_coeff_count);
+        let fold_lane = |(lane, lane_out): (usize, &mut [MaybeUninit<E>])| {
             let lane_start = lane * coeff_count;
             let lane_values = &folded_witness[lane_start..lane_start + coeff_count];
             for (coefficient_pair, dst) in lane_out.iter_mut().enumerate() {
                 let left = 2 * coefficient_pair;
                 let w0 = lane_values[left];
                 let w1 = lane_values[left + 1];
-                *dst = w0 + r * (w1 - w0);
+                dst.write(w0 + r * (w1 - w0));
             }
         };
         par_fold_by_grain(
@@ -319,6 +322,7 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
             |(), ()| (),
         );
 
-        out
+        // SAFETY: `fold_lane` writes every slot of every chunk covering `0..live_lane_count * next_coeff_count`.
+        unsafe { assume_initialized_fold_output(out) }
     }
 }

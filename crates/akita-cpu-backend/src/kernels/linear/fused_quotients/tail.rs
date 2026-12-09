@@ -114,21 +114,22 @@ fn centered_quotient_rows_with_i16_tail_params<
 }
 
 /// Centered A-quotient rows using the protocol CRT prefix plus its 14-bit tail.
-pub fn centered_quotient_rows_with_i16_tail<F: Field + CanonicalEncoding, const D: usize>(
+pub fn centered_quotient_rows_with_i16_tail<'a, F: Field + CanonicalEncoding, const D: usize>(
     negacyclic_slot: &PreparedNttCache<D>,
-    cyclic_slot: &PreparedNttCache<D>,
+    cyclic_slot: impl Into<CyclicNttSlot<'a, D>>,
     tail_slot: &PreparedNttCache<D>,
     num_rows: usize,
     z_folded_rings: &[[i32; D]],
     z_folded_max_abs: u32,
 ) -> Result<Vec<CyclotomicRing<F, D>>, AkitaError> {
+    let cyclic_slot = cyclic_slot.into();
     let tail = tail_slot.i16_tail_pair().ok_or_else(|| {
         AkitaError::InvalidSetup("paired i16-tail NTT domain not prepared".into())
     })?;
     macro_rules! dispatch {
         ($neg_base:expr, $cyc_base:expr) => {{
             let (neg_base, cyc_base) = ($neg_base, $cyc_base);
-            if neg_base.params() != cyc_base.params() {
+            if neg_base.params() != cyc_base.params {
                 return Err(AkitaError::InvalidSetup(
                     "cyclic and negacyclic NTT profiles do not match".into(),
                 ));
@@ -137,9 +138,7 @@ pub fn centered_quotient_rows_with_i16_tail<F: Field + CanonicalEncoding, const 
                 neg_base.negacyclic().ok_or_else(|| {
                     AkitaError::InvalidSetup("negacyclic NTT domain not prepared".into())
                 })?,
-                cyc_base.cyclic().ok_or_else(|| {
-                    AkitaError::InvalidSetup("cyclic NTT domain not prepared".into())
-                })?,
+                cyc_base.cyclic,
                 tail.negacyclic(),
                 tail.cyclic(),
                 num_rows,

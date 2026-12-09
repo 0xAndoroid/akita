@@ -1,16 +1,28 @@
 //! Partitioned decompose-fold accumulation (element- and position-partitioned).
 
+#[cfg(target_arch = "aarch64")]
+use super::narrow_accum::neon::{
+    flush_narrow_accumulator as flush_narrow_accumulator_neon, sparse_mul_acc_i16_prepared,
+    sparse_mul_acc_i16_to_i32_prepared, sparse_mul_acc_i8_prepared,
+    sparse_mul_acc_i8_to_i32_prepared,
+};
+#[cfg(target_arch = "aarch64")]
+use super::narrow_accum::PreparedNarrowTerms;
 use super::narrow_accum::{
     sparse_mul_acc as sparse_mul_acc_narrow, sparse_mul_acc_i16 as sparse_mul_acc_i16_narrow,
     sparse_mul_acc_i16_terms as sparse_mul_acc_i16_narrow_terms,
     sparse_mul_acc_terms as sparse_mul_acc_narrow_terms,
 };
 use super::rotated_accum::{accumulate_rotated_digit_plane, should_use_rotated_challenge};
+#[cfg(target_arch = "aarch64")]
+use super::use_simd_decompose_fold;
 use super::windowed_accum::{gathers_windows, windowed_mul_acc, I8DigitSpan, WindowedChallenge};
 use super::{
     fill_rotated_challenge, sparse_mul_acc, sparse_mul_acc_i16, sparse_mul_acc_i16_pm1,
     sparse_mul_acc_pm1, SignedDigitBasis, ValidatedSparseChallenge, ValidatedSparseChallenges,
 };
+use crate::opaque::decompose_fold::CenteredStorage;
+use crate::opaque::DecomposeFoldWitness;
 use akita_algebra::ring::cyclotomic::BalancedDecomposePow2Params;
 use akita_algebra::CyclotomicRing;
 use akita_challenges::SparseChallenge;
@@ -37,9 +49,19 @@ pub(crate) enum WidePlan<const D: usize> {
 enum ChallengePlan<const D: usize> {
     Wide(WidePlan<D>),
     /// One unchunked pass; the gather lists are present when the window
-    /// kernel serves the challenge.
-    NarrowFull(u64, Option<WindowedChallenge>),
-    NarrowChunked(Vec<Range<usize>>),
+    /// kernel serves the challenge, otherwise `prepared` carries pre-split
+    /// negacyclic offsets for the register-tiled NEON kernel.
+    NarrowFull {
+        contribution: u64,
+        windowed: Option<WindowedChallenge>,
+        #[cfg(target_arch = "aarch64")]
+        prepared: Option<PreparedNarrowTerms<D>>,
+    },
+    NarrowChunked {
+        ranges: Vec<Range<usize>>,
+        #[cfg(target_arch = "aarch64")]
+        prepared: Option<PreparedNarrowTerms<D>>,
+    },
 }
 
 struct PreparedChallenge<'a, const D: usize> {
@@ -65,6 +87,7 @@ fn prepare_challenge<const D: usize>(
     digit_abs_bound: u64,
     window_span: Option<I8DigitSpan>,
     challenge: &SparseChallenge,
+    #[cfg(target_arch = "aarch64")] use_simd: bool,
 ) -> ChallengePlan<D> {
     if should_use_rotated_challenge::<D>(challenge) {
         let mut rotated = Box::new([[0i16; D]; D]);
@@ -72,7 +95,12 @@ fn prepare_challenge<const D: usize>(
         return ChallengePlan::Wide(WidePlan::Rotated(rotated));
     }
     if digit_abs_bound == 0 {
-        return ChallengePlan::NarrowFull(0, None);
+        return ChallengePlan::NarrowFull {
+            contribution: 0,
+            windowed: None,
+            #[cfg(target_arch = "aarch64")]
+            prepared: None,
+        };
     }
 
     let max_chunk_mass = i16::MAX as u64 / digit_abs_bound;
@@ -93,7 +121,18 @@ fn prepare_challenge<const D: usize>(
     };
     if contribution_bound <= i16::MAX as u64 {
         let windowed = window_span.and_then(|span| WindowedChallenge::new::<D>(challenge, span));
-        return ChallengePlan::NarrowFull(contribution_bound, windowed);
+        #[cfg(target_arch = "aarch64")]
+        let prepared = if use_simd && windowed.is_none() && D >= 64 && D.is_multiple_of(64) {
+            PreparedNarrowTerms::<D>::new(challenge)
+        } else {
+            None
+        };
+        return ChallengePlan::NarrowFull {
+            contribution: contribution_bound,
+            windowed,
+            #[cfg(target_arch = "aarch64")]
+            prepared,
+        };
     }
 
     let mut chunk_mass = 0u64;
@@ -111,7 +150,18 @@ fn prepare_challenge<const D: usize>(
     if chunk_start < challenge.coeffs.len() {
         term_ranges.push(chunk_start..challenge.coeffs.len());
     }
-    ChallengePlan::NarrowChunked(term_ranges)
+    #[cfg(target_arch = "aarch64")]
+    let prepared =
+        if use_simd && contribution_bound <= i32::MAX as u64 && D >= 64 && D.is_multiple_of(64) {
+            PreparedNarrowTerms::<D>::new(challenge)
+        } else {
+            None
+        };
+    ChallengePlan::NarrowChunked {
+        ranges: term_ranges,
+        #[cfg(target_arch = "aarch64")]
+        prepared,
+    }
 }
 
 fn partition_thread_count(num_positions_per_block: usize) -> usize {
@@ -159,11 +209,21 @@ impl<const D: usize> DigitPlaneSet<D> for &[i8; D] {
         acc: &mut [[i16; D]],
         challenge: &SparseChallenge,
         windowed: Option<&WindowedChallenge>,
+        #[cfg(target_arch = "aarch64")] prepared: Option<&PreparedNarrowTerms<D>>,
     ) {
-        match windowed {
-            Some(windowed) => windowed_mul_acc(self, windowed, &mut acc[0]),
-            None => sparse_mul_acc_narrow(self, challenge, &mut acc[0]),
+        if let Some(windowed) = windowed {
+            windowed_mul_acc(self, windowed, &mut acc[0]);
+            return;
         }
+        #[cfg(target_arch = "aarch64")]
+        if D >= 64 && D.is_multiple_of(64) {
+            if let Some(terms) = prepared {
+                // SAFETY: the guard enforces the tile size; NEON is baseline on aarch64.
+                unsafe { sparse_mul_acc_i8_prepared(self, terms, &mut acc[0]) };
+                return;
+            }
+        }
+        sparse_mul_acc_narrow(self, challenge, &mut acc[0]);
     }
 
     #[inline]
@@ -173,7 +233,16 @@ impl<const D: usize> DigitPlaneSet<D> for &[i8; D] {
         wide: &mut [[i32; D]],
         challenge: &SparseChallenge,
         term_ranges: &[Range<usize>],
+        #[cfg(target_arch = "aarch64")] prepared: Option<&PreparedNarrowTerms<D>>,
     ) {
+        #[cfg(target_arch = "aarch64")]
+        if D >= 64 && D.is_multiple_of(64) {
+            if let Some(terms) = prepared {
+                // SAFETY: the guard enforces the tile size; NEON is baseline on aarch64.
+                unsafe { sparse_mul_acc_i8_to_i32_prepared(self, terms, &mut wide[0]) };
+                return;
+            }
+        }
         for term_range in term_ranges {
             sparse_mul_acc_narrow_terms(
                 self,
@@ -229,21 +298,43 @@ impl<const D: usize> DigitPlaneSet<D> for DigitPlanes<'_, D> {
         acc: &mut [[i16; D]],
         challenge: &SparseChallenge,
         windowed: Option<&WindowedChallenge>,
+        #[cfg(target_arch = "aarch64")] prepared: Option<&PreparedNarrowTerms<D>>,
     ) {
         match self {
-            Self::I8(planes) => match windowed {
-                Some(windowed) => {
+            Self::I8(planes) => {
+                if let Some(windowed) = windowed {
                     for (plane, dst) in planes.iter().zip(acc) {
                         windowed_mul_acc(plane, windowed, dst);
                     }
+                    return;
                 }
-                None => {
-                    for (plane, dst) in planes.iter().zip(acc) {
-                        sparse_mul_acc_narrow(plane, challenge, dst);
+                #[cfg(target_arch = "aarch64")]
+                if D >= 64 && D.is_multiple_of(64) {
+                    if let Some(terms) = prepared {
+                        for (plane, dst) in planes.iter().zip(acc) {
+                            // SAFETY: the guard enforces the tile size; NEON is baseline on aarch64.
+                            unsafe { sparse_mul_acc_i8_prepared(plane, terms, dst) };
+                        }
+                        return;
                     }
                 }
-            },
+                for (plane, dst) in planes.iter().zip(acc) {
+                    sparse_mul_acc_narrow(plane, challenge, dst);
+                }
+            }
             Self::I16(planes) => {
+                #[cfg(target_arch = "aarch64")]
+                if D >= 64 && D.is_multiple_of(64) {
+                    if let Some(terms) = prepared {
+                        for (plane, dst) in planes.iter().zip(acc) {
+                            // SAFETY: the guard enforces the tile size; NEON is baseline on aarch64.
+                            if !unsafe { sparse_mul_acc_i16_prepared(plane, terms, dst) } {
+                                sparse_mul_acc_i16_narrow(plane, challenge, dst);
+                            }
+                        }
+                        return;
+                    }
+                }
                 for (plane, dst) in planes.iter().zip(acc) {
                     sparse_mul_acc_i16_narrow(plane, challenge, dst);
                 }
@@ -257,7 +348,44 @@ impl<const D: usize> DigitPlaneSet<D> for DigitPlanes<'_, D> {
         wide: &mut [[i32; D]],
         challenge: &SparseChallenge,
         term_ranges: &[Range<usize>],
+        #[cfg(target_arch = "aarch64")] prepared: Option<&PreparedNarrowTerms<D>>,
     ) {
+        #[cfg(target_arch = "aarch64")]
+        if D >= 64 && D.is_multiple_of(64) {
+            if let Some(terms) = prepared {
+                match self {
+                    Self::I8(planes) => {
+                        for (plane, wide_dst) in planes.iter().zip(wide.iter_mut()) {
+                            // SAFETY: the guard enforces the tile size; NEON is baseline on aarch64.
+                            unsafe { sparse_mul_acc_i8_to_i32_prepared(plane, terms, wide_dst) };
+                        }
+                    }
+                    Self::I16(planes) => {
+                        for (plane, wide_dst) in planes.iter().zip(wide.iter_mut()) {
+                            // SAFETY: the guard enforces the tile size; NEON is baseline on aarch64.
+                            if !unsafe {
+                                sparse_mul_acc_i16_to_i32_prepared(plane, terms, wide_dst)
+                            } {
+                                let mut scratch = [0i16; D];
+                                for term_range in term_ranges {
+                                    sparse_mul_acc_i16_narrow_terms(
+                                        plane,
+                                        &challenge.positions[term_range.clone()],
+                                        &challenge.coeffs[term_range.clone()],
+                                        &mut scratch,
+                                    );
+                                    flush_narrow_accumulator(
+                                        std::slice::from_mut(&mut scratch),
+                                        std::slice::from_mut(wide_dst),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
         for term_range in term_ranges {
             let positions = &challenge.positions[term_range.clone()];
             let coefficients = &challenge.coeffs[term_range.clone()];
@@ -281,6 +409,12 @@ impl<const D: usize> DigitPlaneSet<D> for DigitPlanes<'_, D> {
 #[inline]
 fn flush_narrow_accumulator<const D: usize>(narrow: &mut [[i16; D]], wide: &mut [[i32; D]]) {
     debug_assert_eq!(narrow.len(), wide.len());
+    #[cfg(target_arch = "aarch64")]
+    if D.is_multiple_of(16) && use_simd_decompose_fold() {
+        // SAFETY: `D` is a multiple of 16 and NEON is baseline on aarch64.
+        unsafe { flush_narrow_accumulator_neon(narrow, wide) };
+        return;
+    }
     for (narrow_ring, wide_ring) in narrow.iter_mut().zip(wide) {
         for (narrow_coeff, wide_coeff) in narrow_ring.iter_mut().zip(wide_ring) {
             *wide_coeff += i32::from(*narrow_coeff);
@@ -319,7 +453,12 @@ impl<const D: usize> FoldAccumulator<'_, D> {
                     narrow,
                     bound,
                 },
-                ChallengePlan::NarrowFull(contribution, windowed),
+                ChallengePlan::NarrowFull {
+                    contribution,
+                    windowed,
+                    #[cfg(target_arch = "aarch64")]
+                        prepared: prepared_terms,
+                },
             ) => {
                 if *bound + contribution > i16::MAX as u64 {
                     flush_narrow_accumulator(narrow, wide);
@@ -332,6 +471,8 @@ impl<const D: usize> FoldAccumulator<'_, D> {
                         &mut narrow[base..base + num_digits],
                         challenge,
                         windowed.as_ref(),
+                        #[cfg(target_arch = "aarch64")]
+                        prepared_terms.as_ref(),
                     );
                 }
                 *bound += contribution;
@@ -342,7 +483,11 @@ impl<const D: usize> FoldAccumulator<'_, D> {
                     narrow,
                     bound,
                 },
-                ChallengePlan::NarrowChunked(ranges),
+                ChallengePlan::NarrowChunked {
+                    ranges,
+                    #[cfg(target_arch = "aarch64")]
+                        prepared: prepared_terms,
+                },
             ) => {
                 if *bound != 0 {
                     flush_narrow_accumulator(narrow, wide);
@@ -356,6 +501,28 @@ impl<const D: usize> FoldAccumulator<'_, D> {
                         &mut wide[base..base + num_digits],
                         challenge,
                         ranges,
+                        #[cfg(target_arch = "aarch64")]
+                        prepared_terms.as_ref(),
+                    );
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            (
+                Self::Wide(wide),
+                ChallengePlan::NarrowChunked {
+                    ranges,
+                    prepared: Some(prepared_terms),
+                },
+            ) if D >= 64 && D.is_multiple_of(64) => {
+                for (local, ring) in ring_range.enumerate() {
+                    let planes = source.digit_planes(ring, shape, scratch)?;
+                    let base = local * num_digits;
+                    planes.accumulate_chunked_narrow(
+                        &mut [],
+                        &mut wide[base..base + num_digits],
+                        challenge,
+                        ranges,
+                        Some(prepared_terms),
                     );
                 }
             }
@@ -376,7 +543,7 @@ impl<const D: usize> FoldAccumulator<'_, D> {
                 };
                 let plan = match plan {
                     ChallengePlan::Wide(plan) => plan,
-                    ChallengePlan::NarrowFull(..) | ChallengePlan::NarrowChunked(_) => {
+                    ChallengePlan::NarrowFull { .. } | ChallengePlan::NarrowChunked { .. } => {
                         &WidePlan::Generic
                     }
                 };
@@ -408,6 +575,143 @@ impl<const D: usize> FoldAccumulator<'_, D> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PartitionedFoldPlan {
+    num_positions_per_block: usize,
+    shape: DigitShape,
+    digit_abs_bound: u64,
+    window_span: Option<I8DigitSpan>,
+    #[cfg(target_arch = "aarch64")]
+    use_simd: bool,
+    position_tile: usize,
+}
+
+fn element_partitioned_decompose_fold_chunk_into<S: BlockDigits<D>, const D: usize>(
+    source: &S,
+    challenges: &[SparseChallenge],
+    range: &Range<usize>,
+    plan: PartitionedFoldPlan,
+    out: &mut [[i32; D]],
+) -> Result<(), AkitaError> {
+    let PartitionedFoldPlan {
+        num_positions_per_block,
+        shape,
+        digit_abs_bound,
+        window_span,
+        #[cfg(target_arch = "aarch64")]
+        use_simd,
+        position_tile,
+    } = plan;
+    let num_digits = shape.num_digits;
+    let ring_start = (range.start * num_positions_per_block).min(source.num_rings());
+    let ring_end = (range.end * num_positions_per_block).min(source.num_rings());
+    let challenges = ValidatedSparseChallenges::<D>::new(
+        &challenges[range.clone()],
+        ring_end - ring_start,
+        num_positions_per_block,
+    )?;
+    let plans = challenges
+        .iter()
+        .enumerate()
+        .map(|(block_idx, challenge)| PreparedChallenge {
+            challenge,
+            plan: prepare_challenge::<D>(
+                digit_abs_bound,
+                window_span,
+                challenge.challenge(),
+                #[cfg(target_arch = "aarch64")]
+                use_simd,
+            ),
+            block_start: ring_start + block_idx * num_positions_per_block,
+        })
+        .collect::<Vec<_>>();
+    let uses_narrow_accumulation = plans.iter().any(|prepared| match &prepared.plan {
+        ChallengePlan::NarrowFull { .. } => true,
+        #[cfg(target_arch = "aarch64")]
+        ChallengePlan::NarrowChunked { prepared, .. } => prepared.is_none(),
+        #[cfg(not(target_arch = "aarch64"))]
+        ChallengePlan::NarrowChunked { .. } => true,
+        ChallengePlan::Wide(_) => false,
+    });
+    cfg_chunks_mut!(out, position_tile * num_digits)
+        .enumerate()
+        .try_for_each(|(tile_idx, acc)| {
+            let elem_start = tile_idx * position_tile;
+            if elem_start >= num_positions_per_block {
+                return Ok(());
+            }
+            let elem_end = elem_start + acc.len() / num_digits;
+            let mut digit_scratch = source.scratch(shape, 1);
+            let mut accumulator = if uses_narrow_accumulation {
+                let narrow = vec![[0i16; D]; acc.len()];
+                FoldAccumulator::Narrow {
+                    wide: acc,
+                    narrow,
+                    bound: 0,
+                }
+            } else {
+                FoldAccumulator::Wide(acc)
+            };
+            for prepared in &plans {
+                let start = prepared.block_start + elem_start;
+                if start >= ring_end {
+                    continue;
+                }
+                let end = (prepared.block_start + elem_end).min(ring_end);
+                accumulator.accumulate::<S>(
+                    source,
+                    &mut digit_scratch,
+                    start..end,
+                    shape,
+                    prepared,
+                )?;
+            }
+            accumulator.finish();
+            Ok::<(), AkitaError>(())
+        })
+}
+
+fn element_partitioned_decompose_fold_map<S: BlockDigits<D>, R, const D: usize>(
+    source: &S,
+    challenges: &[SparseChallenge],
+    chunk_ranges: &[Range<usize>],
+    num_positions_per_block: usize,
+    shape: DigitShape,
+    mut run: impl FnMut(
+        usize,
+        &mut dyn FnMut(&mut [[i32; D]]) -> Result<(), AkitaError>,
+    ) -> Result<R, AkitaError>,
+) -> Result<Vec<R>, AkitaError> {
+    let inner_width = checked::product([num_positions_per_block, shape.num_digits])
+        .ok_or_else(|| AkitaError::InvalidInput("partitioned fold inner width overflow".into()))?;
+    let use_simd = gathers_windows();
+    let plan = PartitionedFoldPlan {
+        num_positions_per_block,
+        shape,
+        digit_abs_bound: source.digit_abs_bound(shape),
+        window_span: source.i8_digit_span(shape).filter(|_| use_simd),
+        #[cfg(target_arch = "aarch64")]
+        use_simd,
+        position_tile: position_tile_len(num_positions_per_block),
+    };
+    chunk_ranges
+        .iter()
+        .map(|range| {
+            let mut fill = |out: &mut [[i32; D]]| {
+                element_partitioned_decompose_fold_chunk_into(source, challenges, range, plan, out)
+            };
+            run(
+                if shape.num_digits == 0 {
+                    0
+                } else {
+                    inner_width
+                },
+                &mut fill,
+            )
+        })
+        .collect()
+}
+
 pub(crate) fn element_partitioned_decompose_fold<S: BlockDigits<D>, const D: usize>(
     source: &S,
     challenges: &[SparseChallenge],
@@ -415,84 +719,44 @@ pub(crate) fn element_partitioned_decompose_fold<S: BlockDigits<D>, const D: usi
     num_positions_per_block: usize,
     shape: DigitShape,
 ) -> Result<Vec<Vec<[i32; D]>>, AkitaError> {
-    let num_digits = shape.num_digits;
-    let inner_width = checked::product([num_positions_per_block, num_digits])
-        .ok_or_else(|| AkitaError::InvalidInput("partitioned fold inner width overflow".into()))?;
-    let digit_abs_bound = source.digit_abs_bound(shape);
-    let window_span = source.i8_digit_span(shape).filter(|_| gathers_windows());
-    let position_tile = position_tile_len(num_positions_per_block);
-    chunk_ranges
-        .iter()
-        .map(|range| {
-            if inner_width == 0 || num_digits == 0 {
-                return Ok(Vec::new());
-            }
-            let ring_start = (range.start * num_positions_per_block).min(source.num_rings());
-            let ring_end = (range.end * num_positions_per_block).min(source.num_rings());
-            let challenges = ValidatedSparseChallenges::<D>::new(
-                &challenges[range.clone()],
-                ring_end - ring_start,
-                num_positions_per_block,
-            )?;
-            let plans = challenges
-                .iter()
-                .enumerate()
-                .map(|(block_idx, challenge)| PreparedChallenge {
-                    challenge,
-                    plan: prepare_challenge::<D>(
-                        digit_abs_bound,
-                        window_span,
-                        challenge.challenge(),
-                    ),
-                    block_start: ring_start + block_idx * num_positions_per_block,
-                })
-                .collect::<Vec<_>>();
-            let uses_narrow_accumulation = plans.iter().any(|prepared| {
-                matches!(
-                    prepared.plan,
-                    ChallengePlan::NarrowFull(..) | ChallengePlan::NarrowChunked(_)
-                )
-            });
+    element_partitioned_decompose_fold_map(
+        source,
+        challenges,
+        chunk_ranges,
+        num_positions_per_block,
+        shape,
+        |inner_width, fill| {
             let mut out = vec![[0i32; D]; inner_width];
-            cfg_chunks_mut!(out, position_tile * num_digits)
-                .enumerate()
-                .try_for_each(|(tile_idx, acc)| {
-                    let elem_start = tile_idx * position_tile;
-                    if elem_start >= num_positions_per_block {
-                        return Ok(());
-                    }
-                    let elem_end = elem_start + acc.len() / num_digits;
-                    let mut digit_scratch = source.scratch(shape, 1);
-                    let mut accumulator = if uses_narrow_accumulation {
-                        let narrow = vec![[0i16; D]; acc.len()];
-                        FoldAccumulator::Narrow {
-                            wide: acc,
-                            narrow,
-                            bound: 0,
-                        }
-                    } else {
-                        FoldAccumulator::Wide(acc)
-                    };
-                    for prepared in &plans {
-                        let start = prepared.block_start + elem_start;
-                        if start >= ring_end {
-                            continue;
-                        }
-                        let end = (prepared.block_start + elem_end).min(ring_end);
-                        accumulator.accumulate::<S>(
-                            source,
-                            &mut digit_scratch,
-                            start..end,
-                            shape,
-                            prepared,
-                        )?;
-                    }
-                    accumulator.finish();
-                    Ok::<(), AkitaError>(())
-                })?;
+            if inner_width != 0 {
+                fill(&mut out)?;
+            }
             Ok(out)
-        })
-        .collect()
+        },
+    )
+}
+
+pub(crate) fn element_partitioned_decompose_fold_witnesses<S: BlockDigits<D>, const D: usize>(
+    source: &S,
+    challenges: &[SparseChallenge],
+    chunk_ranges: &[Range<usize>],
+    num_positions_per_block: usize,
+    shape: DigitShape,
+) -> Result<Vec<DecomposeFoldWitness>, AkitaError> {
+    element_partitioned_decompose_fold_map(
+        source,
+        challenges,
+        chunk_ranges,
+        num_positions_per_block,
+        shape,
+        |inner_width, fill| {
+            if inner_width == 0 {
+                return Ok(DecomposeFoldWitness::from_centered_rows::<D>(Vec::new()));
+            }
+            let mut out = CenteredStorage::zeroed_rows::<D>(inner_width);
+            fill(out.as_rows_mut::<D>())?;
+            DecomposeFoldWitness::from_centered_storage::<D>(out)
+        },
+    )
 }
 
 /// Element-partitioned accumulation for multi-digit dense witnesses.

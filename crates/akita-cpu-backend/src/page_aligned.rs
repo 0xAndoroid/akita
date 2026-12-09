@@ -1,11 +1,16 @@
 //! Prover-local page-aligned buffers for zero-copy device mapping.
 
+use akita_error::{checked, AkitaError};
+#[cfg(feature = "parallel")]
+use jolt_field::solinas::parallel::*;
+use jolt_field::{cfg_iter, cfg_iter_mut};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::any::Any;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
-use std::mem::{align_of, size_of};
+use std::mem::{align_of, needs_drop, size_of, MaybeUninit};
 use std::ops::{Deref, DerefMut};
 use std::ptr::{copy_nonoverlapping, drop_in_place, slice_from_raw_parts_mut, NonNull};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 pub const PAGE_ALIGN_BYTES: usize = 16_384;
@@ -53,6 +58,67 @@ impl<T> PageAlignedBuffer<T> {
         let raw = unsafe { alloc_zeroed(layout) };
         let ptr = NonNull::new(raw.cast::<T>())?;
         Some((ptr, backing_bytes, layout))
+    }
+
+    pub(crate) fn from_par_map<S: Sync>(
+        src: &[S],
+        f: impl Fn(&S) -> T + Send + Sync,
+    ) -> Option<Self>
+    where
+        T: Send,
+    {
+        struct Guard<T> {
+            ptr: NonNull<T>,
+            layout: Layout,
+            initialized: Option<Vec<AtomicBool>>,
+        }
+        impl<T> Drop for Guard<T> {
+            fn drop(&mut self) {
+                if let Some(flags) = &mut self.initialized {
+                    for (idx, flag) in flags.iter_mut().enumerate() {
+                        if *flag.get_mut() {
+                            // SAFETY: slot `idx` was initialized before unwinding.
+                            unsafe { drop_in_place(self.ptr.as_ptr().add(idx)) };
+                        }
+                    }
+                }
+                // SAFETY: `self.ptr` was allocated with `self.layout`.
+                unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout) };
+            }
+        }
+
+        let (ptr, backing_bytes, layout) = Self::allocate_zeroed_raw(src.len())?;
+        let guard = Guard {
+            ptr,
+            layout,
+            initialized: needs_drop::<T>().then(|| {
+                (0..src.len())
+                    .map(|_| AtomicBool::new(false))
+                    .collect::<Vec<_>>()
+            }),
+        };
+        // SAFETY: `ptr` has space for `src.len()` uninitialized `T` elements.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(ptr.as_ptr().cast::<MaybeUninit<T>>(), src.len())
+        };
+        let flags = guard.initialized.as_deref();
+        cfg_iter_mut!(dst)
+            .zip(cfg_iter!(src))
+            .enumerate()
+            .for_each(|(idx, (slot, item))| {
+                slot.write(f(item));
+                if let Some(flags) = flags {
+                    flags[idx].store(true, Ordering::Relaxed);
+                }
+            });
+        std::mem::forget(guard);
+        Some(Self {
+            device_cache: OnceLock::new(),
+            ptr,
+            len: src.len(),
+            backing_bytes,
+            layout,
+        })
     }
 
     pub fn from_slice(src: &[T]) -> Option<Self>
@@ -170,10 +236,139 @@ impl<T> Drop for PageAlignedBuffer<T> {
     }
 }
 
+#[derive(Debug)]
+enum ProverDigitStorage {
+    Vec(Vec<i8>),
+    PageAligned(PageAlignedBuffer<i8>),
+}
+
+impl ProverDigitStorage {
+    fn as_slice(&self) -> &[i8] {
+        match self {
+            Self::Vec(v) => v,
+            Self::PageAligned(buf) => buf,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [i8] {
+        match self {
+            Self::Vec(v) => v,
+            Self::PageAligned(buf) => buf,
+        }
+    }
+
+    const fn page_aligned_backing_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Vec(_) => None,
+            Self::PageAligned(buf) => Some(buf.backing_bytes()),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ProverDigitBlocks {
+    digits: ProverDigitStorage,
+    block_sizes: Vec<usize>,
+    digit_stride: usize,
+}
+
+impl ProverDigitBlocks {
+    pub(crate) fn zeroed(block_sizes: Vec<usize>, digit_stride: usize) -> Result<Self, AkitaError> {
+        let total_planes = checked::sum(block_sizes.iter().copied())
+            .ok_or_else(|| AkitaError::InvalidInput("digit block size overflow".to_string()))?;
+        let total_digits = total_planes
+            .checked_mul(digit_stride)
+            .ok_or_else(|| AkitaError::InvalidInput("digit block length overflow".to_string()))?;
+        let digits = (total_digits >= PAGE_ALIGN_BYTES)
+            .then(|| PageAlignedBuffer::zeroed_i8(total_digits))
+            .flatten()
+            .map_or_else(
+                || ProverDigitStorage::Vec(vec![0i8; total_digits]),
+                ProverDigitStorage::PageAligned,
+            );
+        Ok(Self {
+            digits,
+            block_sizes,
+            digit_stride,
+        })
+    }
+
+    pub(crate) fn digit_stride(&self) -> usize {
+        self.digit_stride
+    }
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.block_sizes.len()
+    }
+
+    pub(crate) fn total_planes(&self) -> usize {
+        self.block_sizes.iter().sum()
+    }
+
+    pub(crate) fn block_sizes(&self) -> &[usize] {
+        &self.block_sizes
+    }
+
+    pub(crate) const fn digits_page_aligned_bytes(&self) -> Option<usize> {
+        self.digits.page_aligned_backing_bytes()
+    }
+
+    pub(crate) fn ensure_stride<const D: usize>(&self) -> Result<(), AkitaError> {
+        if self.digit_stride != D {
+            return Err(AkitaError::InvalidInput(format!(
+                "digit blocks stride {} does not match requested D={D}",
+                self.digit_stride
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn typed_planes<const D: usize>(&self) -> Result<&[[i8; D]], AkitaError> {
+        self.ensure_stride::<D>()?;
+        let digits = self.digits.as_slice();
+        let (planes, remainder) = digits.as_chunks::<D>();
+        if !remainder.is_empty() {
+            return Err(AkitaError::InvalidSize {
+                expected: digits.len() - remainder.len() + D,
+                actual: digits.len(),
+            });
+        }
+        Ok(planes)
+    }
+
+    pub(crate) fn split_typed_blocks_mut<const D: usize>(
+        &mut self,
+    ) -> Result<Vec<&mut [[i8; D]]>, AkitaError> {
+        self.ensure_stride::<D>()?;
+        let digits = self.digits.as_mut_slice();
+        let digits_len = digits.len();
+        let (mut tail, remainder) = digits.as_chunks_mut::<D>();
+        if !remainder.is_empty() {
+            return Err(AkitaError::InvalidSize {
+                expected: digits_len - remainder.len() + D,
+                actual: digits_len,
+            });
+        }
+        let mut blocks = Vec::with_capacity(self.block_sizes.len());
+        for &block_size in &self.block_sizes {
+            let (head, rest) = tail
+                .split_at_mut_checked(block_size)
+                .ok_or_else(|| AkitaError::InvalidInput("digit block boundary overflow".into()))?;
+            blocks.push(head);
+            tail = rest;
+        }
+        if !tail.is_empty() {
+            return Err(AkitaError::InvalidInput(
+                "digit block sizes do not cover all planes".into(),
+            ));
+        }
+        Ok(blocks)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     struct DropFlag(Arc<AtomicBool>);

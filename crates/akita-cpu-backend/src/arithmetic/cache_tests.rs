@@ -246,7 +246,7 @@ fn slow_small_ntt_build_returns_published_larger_prefix() {
             ..key(6)
         };
         let cyclic_address = p
-            .with_shared_ntt::<D, _>(cyclic, |cache| Ok(cache as *const _ as usize))
+            .with_shared_cyclic_ntt::<D, _>(cyclic, |cache| Ok(cache as *const _ as usize))
             .unwrap();
         assert_ne!(large, cyclic_address);
         assert_eq!(p.shared_ntt_cache_metrics().unwrap().len(), 2);

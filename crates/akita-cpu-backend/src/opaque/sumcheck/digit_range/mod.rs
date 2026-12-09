@@ -18,7 +18,12 @@ mod class_indexed_product;
 pub(crate) mod class_indexed_range_leaf;
 mod class_indexed_state;
 mod compact_digit_source;
+mod device;
 pub(crate) mod direct_range_leaf;
+pub use device::{
+    RangeDevice, RangeDeviceFactory, RangeDeviceRound, RangePrefixWeights, ResidentPrefixWeights,
+};
+pub use range_poly::OctetClassTerms;
 pub(crate) mod exact_prefix;
 mod range_class_tables;
 pub(crate) mod range_poly;

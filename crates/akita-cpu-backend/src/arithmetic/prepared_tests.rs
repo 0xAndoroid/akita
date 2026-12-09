@@ -1,15 +1,20 @@
 use super::{CpuBackend, CpuPreparedSetup};
+use crate::kernels::linear::DigitMatVecDevice;
 use crate::opaque::RingSwitchRelationView;
 use crate::opaque::{ComputeBackendSetup, DigitRowsComputeBackend};
 use crate::opaque::{RingSwitchRelationKernel, RingSwitchRelationPlan};
 use crate::AkitaProverSetup;
 use akita_challenges::SparseChallengeConfig;
+use akita_error::AkitaError;
 use akita_params::MAX_I8_LOG_BASIS;
-use akita_params::{CommittedGroupParams, SetupMatrixCapacity, SisModulusProfileId};
+use akita_params::{CommittedGroupParams, FlatMatrix, SetupMatrixCapacity, SisModulusProfileId};
 use akita_types::{NttCacheKey, NttTransformDomain};
-use jolt_field::Prime64Offset59;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use jolt_field::{Prime64Offset59, Ring};
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Duration;
 
 pub(super) type F = Prime64Offset59;
 pub(super) const D: usize = 64;
@@ -82,6 +87,63 @@ fn prepare_setup_starts_with_empty_ntt_cache() {
         .expect("prepared");
     assert_eq!(prepared.shared_ntt_cache_bytes(), 0);
     assert!(prepared.shared_ntt.lock().unwrap().is_empty());
+}
+
+#[test]
+fn reuses_transforms_only_for_the_same_public_matrix() {
+    let previous = Arc::new(CpuBackend::<F, F>::new(prepared().expanded).unwrap());
+    previous.prewarm_shared_ntt(D).unwrap();
+    let profile = previous.shared_ntt_profile(D).unwrap();
+    let slot = Arc::downgrade(
+        previous
+            .prepared()
+            .unwrap()
+            .shared_ntt
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap(),
+    );
+    let mut snapshot = previous
+        .snapshot_public_matrix_transforms_with_seed_key(None, None)
+        .unwrap();
+    let owner = Arc::downgrade(&previous);
+    drop(previous);
+    assert!(owner.upgrade().is_none());
+    assert!(slot.upgrade().is_some());
+
+    let equivalent = CpuPreparedSetup::new(
+        AkitaProverSetup::<F>::generate_with_capacity(9, 2, setup_capacity(D))
+            .unwrap()
+            .expanded,
+    );
+    equivalent
+        .reuse_public_matrix_transforms_verified_with_seed_key(&mut snapshot, None)
+        .unwrap();
+    assert_eq!(equivalent.shared_ntt_profile(D).unwrap(), profile);
+    equivalent.prewarm_shared_ntt(D).unwrap();
+    assert_eq!(equivalent.ntt_slot_build_count(), 0);
+
+    let shorter = CpuPreparedSetup::new(
+        AkitaProverSetup::<F>::generate_with_capacity(8, 1, setup_capacity(D / 2))
+            .unwrap()
+            .expanded,
+    );
+    shorter
+        .reuse_public_matrix_transforms_verified_with_seed_key(&mut snapshot, None)
+        .unwrap();
+    assert!(shorter.shared_ntt_cache_metrics().unwrap().is_empty());
+
+    let mut different = (*equivalent.expanded).clone();
+    let mut coefficients = different.shared_matrix().as_field_slice().to_vec();
+    coefficients[0] += F::from_u64(1);
+    different.shared_matrix = FlatMatrix::from_flat_data(coefficients);
+    let different = CpuPreparedSetup::new(Arc::new(different));
+    different
+        .reuse_public_matrix_transforms_verified_with_seed_key(&mut snapshot, None)
+        .unwrap();
+    assert!(different.shared_ntt_cache_metrics().unwrap().is_empty());
 }
 
 #[test]
@@ -465,4 +527,259 @@ fn relation_prewarm_joins_d_a_b_prefixes_before_kernel_execution() {
         backend.ensure_ntt_slot(&prepared, key).unwrap();
     }
     assert_eq!(prepared.ntt_slot_build_count(), 2);
+}
+
+#[test]
+fn seed_derived_key_and_verified_tag_reuse_match_and_reject_mismatches() {
+    use akita_types::{derive_public_matrix_prefix, AkitaExpandedSetup};
+
+    let len = 16_384 * 2 + 17;
+    let setup_a = AkitaProverSetup::<F>::generate_with_capacity(
+        8,
+        1,
+        SetupMatrixCapacity {
+            num_field_elements: len,
+        },
+    )
+    .unwrap();
+    let desc_a = setup_a.expanded.descriptor().clone();
+    let seed_a = desc_a.setup_seed.clone();
+    let prepared_from = |desc, matrix| {
+        CpuPreparedSetup::new(Arc::new(
+            AkitaExpandedSetup::from_trusted_seed_derived_parts_unchecked(desc, matrix),
+        ))
+    };
+    let prepared_a = CpuBackend::<F, F>::for_arithmetic_tests()
+        .prepare_setup(&setup_a)
+        .unwrap();
+    prepared_a.prewarm_shared_ntt(D).unwrap();
+    let mut snapshot = prepared_a
+        .snapshot_public_matrix_transforms_with_seed_key(None, Some((seed_a.clone(), len)))
+        .unwrap();
+
+    let prepared_same = prepared_from(desc_a.clone(), derive_public_matrix_prefix(len, &seed_a));
+    assert!(prepared_same
+        .reuse_public_matrix_transforms_verified_with_seed_key(&mut snapshot, Some((&seed_a, len)))
+        .unwrap());
+    prepared_same.prewarm_shared_ntt(D).unwrap();
+    assert_eq!(
+        prepared_same.ntt_slot_build_count.load(Ordering::Relaxed),
+        0
+    );
+    assert!(prepared_same
+        .reuse_public_matrix_transforms_verified_with_seed_key(&mut snapshot, None)
+        .unwrap());
+
+    let mut desc_smaller = desc_a.clone();
+    desc_smaller.num_field_elements = 16_384;
+    let prepared_smaller =
+        prepared_from(desc_smaller, derive_public_matrix_prefix(16_384, &seed_a));
+    assert!(!prepared_smaller
+        .reuse_public_matrix_transforms_verified_with_seed_key(
+            &mut snapshot,
+            Some((&seed_a, 16_384))
+        )
+        .unwrap());
+
+    let mut seed_other = seed_a.clone();
+    seed_other.seed[0] ^= 0xFF;
+    let mut desc_other = desc_a.clone();
+    desc_other.setup_seed = seed_other.clone();
+    let prepared_other = prepared_from(desc_other, derive_public_matrix_prefix(len, &seed_other));
+    assert!(!prepared_other
+        .reuse_public_matrix_transforms_verified_with_seed_key(
+            &mut snapshot,
+            Some((&seed_other, len))
+        )
+        .unwrap());
+
+    let mut mutated = setup_a.expanded.shared_matrix().as_field_slice().to_vec();
+    *mutated.last_mut().unwrap() += F::from_u64(1);
+    let prepared_tampered = prepared_from(desc_a, FlatMatrix::from_flat_data(mutated));
+    assert!(!prepared_tampered
+        .reuse_public_matrix_transforms_verified_with_seed_key(&mut snapshot, None)
+        .unwrap());
+    let mut snap_b = prepared_tampered
+        .snapshot_public_matrix_transforms_with_seed_key(Some(snapshot), None)
+        .unwrap();
+    assert!(!prepared_a
+        .reuse_public_matrix_transforms_verified_with_seed_key(&mut snap_b, None)
+        .unwrap());
+    assert!(prepared_tampered
+        .reuse_public_matrix_transforms_verified_with_seed_key(&mut snap_b, None)
+        .unwrap());
+
+    let mut snap_no_key = prepared_a
+        .snapshot_public_matrix_transforms_with_seed_key(None, Some((seed_a.clone(), len - 1)))
+        .unwrap();
+    assert!(!prepared_tampered
+        .reuse_public_matrix_transforms_verified_with_seed_key(
+            &mut snap_no_key,
+            Some((&seed_a, len))
+        )
+        .unwrap());
+}
+
+#[derive(Debug)]
+struct DummyDigitMatVecDevice;
+
+impl DigitMatVecDevice for DummyDigitMatVecDevice {
+    fn mat_vec(
+        &self,
+        _: usize,
+        _: usize,
+        _: &[Range<usize>],
+        _: &mut dyn FnMut(&mut [i8]),
+    ) -> Result<Vec<u32>, AkitaError> {
+        Ok(Vec::new())
+    }
+}
+
+fn neg_key(num_ring_elements: usize) -> NttCacheKey {
+    NttCacheKey {
+        ring_d: D,
+        num_ring_elements,
+        domain: NttTransformDomain::Negacyclic,
+    }
+}
+
+#[test]
+fn digit_mat_vec_device_lifecycle_snapshot_and_concurrency() {
+    let setup = AkitaProverSetup::<F>::generate_with_capacity(8, 1, setup_capacity(16)).unwrap();
+
+    // 1. Attach, zero-element slot rejection, snapshot transfer, and drop lifecycle.
+    let prepared = CpuPreparedSetup::new(Arc::clone(&setup.expanded));
+    let device: Arc<dyn DigitMatVecDevice> = Arc::new(DummyDigitMatVecDevice);
+    let device_weak = Arc::downgrade(&device);
+    let builds = AtomicUsize::new(0);
+    let attached = prepared
+        .digit_mat_vec_device(
+            D,
+            4,
+            Some(&|| {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(Arc::clone(&device)))
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert!(Arc::ptr_eq(&attached, &device));
+    assert!(matches!(
+        prepared.with_shared_ntt::<D, _>(neg_key(0), |_| Ok(())),
+        Err(AkitaError::InvalidSetup(_))
+    ));
+    let mut snapshot = prepared
+        .snapshot_public_matrix_transforms_with_seed_key(None, None)
+        .unwrap();
+    assert_eq!(prepared.shared_ntt_cache_bytes(), 0);
+    assert!(prepared.shared_ntt_cache_metrics().unwrap().is_empty());
+
+    let prepared_b = CpuPreparedSetup::new(Arc::clone(&setup.expanded));
+    prepared_b
+        .reuse_public_matrix_transforms_verified_with_seed_key(&mut snapshot, None)
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &prepared_b
+            .digit_mat_vec_device(D, 4, None)
+            .unwrap()
+            .unwrap(),
+        &device
+    ));
+    drop((attached, device, snapshot));
+    prepared.drop_built_ntt_slots().unwrap();
+    assert!(device_weak.upgrade().is_some());
+    drop(prepared_b);
+    assert!(device_weak.upgrade().is_none());
+
+    // 2. Reusing NTT slots preserves target's own device record.
+    let (src, dst) = (
+        CpuPreparedSetup::new(Arc::clone(&setup.expanded)),
+        CpuPreparedSetup::new(Arc::clone(&setup.expanded)),
+    );
+    src.with_shared_ntt::<D, _>(neg_key(4), |_| Ok(())).unwrap();
+    let mut slot_snap = src
+        .snapshot_public_matrix_transforms_with_seed_key(None, None)
+        .unwrap();
+    let own_dev: Arc<dyn DigitMatVecDevice> = Arc::new(DummyDigitMatVecDevice);
+    let _ = dst
+        .digit_mat_vec_device(D, 4, Some(&|| Ok(Some(Arc::clone(&own_dev)))))
+        .unwrap()
+        .unwrap();
+    dst.reuse_public_matrix_transforms_verified_with_seed_key(&mut slot_snap, None)
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &dst.digit_mat_vec_device(D, 4, None).unwrap().unwrap(),
+        &own_dev
+    ));
+    assert_eq!(dst.shared_ntt_cache_metrics().unwrap()[0].key, neg_key(4));
+
+    // 3. Concurrent single-flight build + concurrent slot publish/growth.
+    let conc = CpuPreparedSetup::new(Arc::clone(&setup.expanded));
+    let (barrier, builds) = (Barrier::new(2), AtomicUsize::new(0));
+    let (first, second) = thread::scope(|scope| {
+        let worker = || {
+            barrier.wait();
+            conc.digit_mat_vec_device(
+                D,
+                4,
+                Some(&|| {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(50));
+                    Ok(Some(
+                        Arc::new(DummyDigitMatVecDevice) as Arc<dyn DigitMatVecDevice>
+                    ))
+                }),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let h = scope.spawn(worker);
+        (worker(), h.join().unwrap())
+    });
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert!(Arc::ptr_eq(&first, &second));
+
+    let conc2 = CpuPreparedSetup::new(Arc::clone(&setup.expanded));
+    let dev2: Arc<dyn DigitMatVecDevice> = Arc::new(DummyDigitMatVecDevice);
+    thread::scope(|scope| {
+        let h = scope.spawn(|| {
+            barrier.wait();
+            conc2
+                .with_shared_ntt::<D, _>(neg_key(4), |_| Ok(()))
+                .unwrap();
+        });
+        barrier.wait();
+        assert!(Arc::ptr_eq(
+            &conc2
+                .digit_mat_vec_device(D, 4, Some(&|| Ok(Some(Arc::clone(&dev2)))))
+                .unwrap()
+                .unwrap(),
+            &dev2,
+        ));
+        h.join().unwrap();
+    });
+    conc2
+        .with_shared_ntt::<D, _>(neg_key(8), |_| Ok(()))
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &conc2.digit_mat_vec_device(D, 4, None).unwrap().unwrap(),
+        &dev2
+    ));
+    assert_eq!(conc2.shared_ntt_cache_metrics().unwrap()[0].key, neg_key(8));
+
+    // 4. Device build errors propagate instead of silently falling back to None.
+    let err_setup = CpuPreparedSetup::new(Arc::clone(&setup.expanded));
+    let err = err_setup
+        .digit_mat_vec_device(
+            D,
+            4,
+            Some(&|| Err(AkitaError::Internal("injected build failure".into()))),
+        )
+        .unwrap_err();
+    assert!(matches!(err, AkitaError::Internal(_)));
+    assert!(err_setup
+        .digit_mat_vec_device(D, 4, None)
+        .unwrap()
+        .is_none());
 }

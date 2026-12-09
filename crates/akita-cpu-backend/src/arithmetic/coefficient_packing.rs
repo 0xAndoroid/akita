@@ -4,7 +4,61 @@ use crate::opaque::SubringCoefficientPackingPlan;
 use akita_error::{checked, AkitaError};
 use akita_types::FpExtEncoding;
 use jolt_field::solinas::parallel::*;
-use jolt_field::{AdditiveGroup, ExtField, Field, MulBaseUnreduced, Unreduced};
+use jolt_field::{
+    AdditiveGroup, ExtField, Field, MulBaseUnreduced, Prime128Offset6A23801F, Unreduced,
+};
+use std::any::Any;
+use std::fmt::Debug;
+use std::sync::{Arc, OnceLock};
+
+pub struct DensePackingInput<'a> {
+    pub coeffs: &'a [Prime128Offset6A23801F],
+    pub device_cache: Option<&'a OnceLock<Box<dyn Any + Send + Sync>>>,
+    pub live_coeff_len: usize,
+    pub num_live_positions: usize,
+    pub ring_d: usize,
+    pub subring_dimension: usize,
+    pub positions_per_block: usize,
+    pub num_live_blocks: usize,
+    pub position_weights: &'a [Prime128Offset6A23801F],
+    pub packing_weights: &'a [Prime128Offset6A23801F],
+}
+
+pub struct PackedDigitsPackingInput<'a> {
+    pub storage: &'a [u8],
+    pub backing_bytes: usize,
+    pub device_cache: Option<&'a OnceLock<Box<dyn Any + Send + Sync>>>,
+    pub bit_width: u8,
+    pub live_coeff_len: usize,
+    pub num_live_positions: usize,
+    pub ring_d: usize,
+    pub subring_dimension: usize,
+    pub positions_per_block: usize,
+    pub num_live_blocks: usize,
+    pub position_weights: &'a [Prime128Offset6A23801F],
+    pub packing_weights: &'a [Prime128Offset6A23801F],
+}
+
+pub trait CoefficientPackingDevice: Debug + Send + Sync {
+    /// # Safety
+    /// Any `input.device_cache` must drop strictly before `input.coeffs` is mutated or freed.
+    unsafe fn dense_fp128_partials(
+        &self,
+        input: &DensePackingInput<'_>,
+    ) -> Option<Result<Vec<Prime128Offset6A23801F>, AkitaError>>;
+
+    /// # Safety
+    /// `input.storage.as_ptr()` must be 16 KiB-aligned with at least `input.backing_bytes`
+    /// initialized bytes (multiple of 16 KiB), and any `input.device_cache` must drop strictly
+    /// before those pages are mutated or freed.
+    unsafe fn packed_digits_fp128_partials(
+        &self,
+        input: &PackedDigitsPackingInput<'_>,
+    ) -> Option<Result<Vec<Prime128Offset6A23801F>, AkitaError>>;
+}
+
+pub static COEFFICIENT_PACKING_DEVICE: OnceLock<Arc<dyn CoefficientPackingDevice>> =
+    OnceLock::new();
 
 fn zero_vec<T: AdditiveGroup>(len: usize) -> Result<Vec<T>, AkitaError> {
     let mut values = Vec::new();
@@ -80,6 +134,7 @@ pub(crate) fn coefficient_packing_partials_from_position_source<F, E, P, const D
     nonzero_positions: usize,
     position_at: impl Fn(usize) -> Result<P, AkitaError> + Sync,
     coefficient: impl Fn(usize, usize, &P) -> F + Sync,
+    small_coefficient: impl Fn(usize, usize, &P) -> Option<i16> + Sync,
 ) -> Result<Vec<F>, AkitaError>
 where
     F: Field,
@@ -204,6 +259,70 @@ where
                     }
                 }
                 products.into_iter().map(E::reduce_product).collect()
+            } else if live_in_block > 0
+                && small_coefficient(first_position, 0, &position_at(first_position)?).is_some()
+            {
+                // A digit source: every product is weight x small integer.
+                // Digits are offset to be non-negative, the widening
+                // products are summed unreduced, and the offset's share
+                // (the same weight total for every accumulator) is removed
+                // after one reduction per flush.
+                const DIGIT_OFFSET: u64 = 1 << 15;
+                // Terms summed between reductions; far inside the
+                // small-product accumulator's headroom.
+                const FLUSH_POSITIONS: usize = 1 << 10;
+                let mut reduced = zero_vec::<E>(s)?;
+                let mut sums = zero_vec::<<E as Unreduced>::SmallProduct>(s)?;
+                let mut weight_total = E::zero();
+                for (position_in_block, weights) in fused_weights
+                    .chunks_exact(stride)
+                    .take(live_in_block)
+                    .enumerate()
+                {
+                    let position =
+                        first_position
+                            .checked_add(position_in_block)
+                            .ok_or_else(|| {
+                                AkitaError::Internal(
+                                    "digit coefficient-packing position overflow".into(),
+                                )
+                            })?;
+                    let source_position = position_at(position)?;
+                    let mut coefficient_index = 0;
+                    for sum in &mut sums {
+                        for &weight in weights {
+                            let digit =
+                                small_coefficient(position, coefficient_index, &source_position)
+                                    .ok_or_else(|| {
+                                        AkitaError::Internal(
+                                            "digit coefficient-packing source changed kind".into(),
+                                        )
+                                    })?;
+                            let shifted = (i64::from(digit) + DIGIT_OFFSET as i64) as u64;
+                            *sum += weight.mul_u64_unreduced(shifted);
+                            coefficient_index += 1;
+                        }
+                    }
+                    debug_assert_eq!(coefficient_index, D);
+                    for &weight in weights {
+                        weight_total += weight;
+                    }
+                    if (position_in_block + 1) % FLUSH_POSITIONS == 0 {
+                        let full = std::mem::replace(
+                            &mut sums,
+                            zero_vec::<<E as Unreduced>::SmallProduct>(s)?,
+                        );
+                        for (value, sum) in reduced.iter_mut().zip(full) {
+                            *value += E::reduce_small_product(sum);
+                        }
+                    }
+                }
+                let offset_share = weight_total.mul_base(F::from_u64(DIGIT_OFFSET));
+                for (value, sum) in reduced.iter_mut().zip(sums) {
+                    *value += E::reduce_small_product(sum);
+                    *value -= offset_share;
+                }
+                reduced
             } else {
                 let mut reduced = zero_vec::<E>(s)?;
                 for (position_in_block, weights) in fused_weights
@@ -281,8 +400,8 @@ mod tests {
         FpExtEncoding, PreparedSubringCoefficientPackingPoint, SubringCoefficientPackingTables,
     };
     use jolt_field::{
-        CanonicalEncoding, Ext2, ExtField, Field, FpExt4, One, Prime128Offset6A23801F,
-        Prime32Offset99, Prime64Offset59, Ring,
+        CanonicalEncoding, Ext2, ExtField, Field, FpExt4, MulBaseUnreduced, One,
+        Prime128Offset6A23801F, Prime32Offset99, Prime64Offset59, Ring,
     };
 
     type F = Prime32Offset99;
@@ -302,7 +421,7 @@ mod tests {
     fn assert_dense_matches_reference<T, U, const RING_D: usize>(s: usize)
     where
         T: Field + CanonicalEncoding + Ring,
-        U: ExtField<T> + FpExtEncoding<T> + Ring + jolt_field::MulBaseUnreduced<T>,
+        U: ExtField<T> + FpExtEncoding<T> + Ring + MulBaseUnreduced<T> + 'static,
     {
         const POSITIONS: usize = 32;
         let geometry = SubringCoefficientPackingGeometry::try_new(U::DEGREE, RING_D, s).unwrap();

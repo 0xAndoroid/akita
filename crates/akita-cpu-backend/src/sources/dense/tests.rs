@@ -733,3 +733,65 @@ fn compact_dense_source_validates_extent_and_exports_zero_extension() {
     }
     assert!(DensePoly::<F>::from_field_prefix(usize::BITS as usize, vec![]).is_err());
 }
+
+#[test]
+fn signed_u64_diffs_matches_field_prefix_and_reach_on_extremes_and_small_modulus() {
+    use jolt_field::{CanonicalEncoding, Field, One, Prime30Offset35};
+
+    fn check<G: Field + CanonicalEncoding>(
+        num_vars: usize,
+        pairs: &[(u64, u64)],
+        extra_thresh: Option<u128>,
+    ) {
+        let modulus = (-G::one()).to_u128_checked().unwrap() + 1;
+        let vals: Vec<G> = pairs
+            .iter()
+            .map(|&(a, b)| G::from_i128(i128::from(a) - i128::from(b)))
+            .collect();
+        let ref_p = DensePoly::<G>::from_field_prefix(num_vars, vals).unwrap();
+        let fast_p =
+            DensePoly::<G>::from_signed_u64_diffs(num_vars, pairs.len(), |i| pairs[i]).unwrap();
+        assert_eq!(
+            (&fast_p, fast_p.nonzero_coeff_len()),
+            (&ref_p, ref_p.nonzero_coeff_len())
+        );
+        for thresh in std::iter::once(modulus / 2).chain(extra_thresh) {
+            assert_eq!(
+                fast_p.committed_centered_reach(modulus, thresh).unwrap(),
+                ref_p.committed_centered_reach(modulus, thresh).unwrap(),
+            );
+        }
+    }
+
+    assert!(DensePoly::<F>::from_signed_u64_diffs(4, 17, |_| (0, 0)).is_err());
+    assert!(DensePoly::<F>::from_signed_u64_diffs(usize::BITS as usize, 0, |_| (0, 0)).is_err());
+    let big: Vec<_> = (0..5000usize)
+        .map(|i| match i {
+            0 => (u64::MAX, 0),
+            1 => (0, u64::MAX),
+            2 => (42, 42),
+            4095 => (12345, 99999),
+            4096.. => (7, 7),
+            _ => (
+                (i as u64).wrapping_mul(1_000_003),
+                (i as u64).wrapping_mul(97),
+            ),
+        })
+        .collect();
+    for (nv, pairs) in [
+        (10, vec![]),
+        (10, vec![(0, 0); 500]),
+        (10, vec![(u64::MAX, u64::MAX); 500]),
+        (10, vec![(u64::MAX, 0), (0, 0), (0, 0)]),
+        (10, vec![(0, u64::MAX), (0, 0), (0, 0)]),
+        (14, big),
+    ] {
+        check::<F>(nv, &pairs, Some(100));
+    }
+    let small_mod = (-Prime30Offset35::one()).to_u128_checked().unwrap() + 1;
+    check::<Prime30Offset35>(
+        6,
+        &[(u64::MAX, 0), (0, u64::MAX), (small_mod as u64, 0), (0, 0)],
+        None,
+    );
+}

@@ -4,16 +4,93 @@
 //! a method const generic and views the flat coefficients at kernel entry.
 
 use super::poly::DensePoly;
+use crate::as_fp128_slice;
+use crate::opaque::decompose_fold::CenteredStorage;
 use crate::opaque::DecomposeFoldWitness;
 use crate::sources::block_digits::{CachedDigits, DigitShape, LiveRings};
-use crate::sources::poly_helpers::{element_partitioned_decompose_fold, SignedDigitBasis};
+use crate::sources::poly_helpers::{
+    element_partitioned_decompose_fold_witnesses, DenseDecomposeFoldInput, SignedDigitBasis,
+    ValidatedSparseChallenges, DECOMPOSE_FOLD_DEVICE,
+};
 use akita_algebra::ring::cyclotomic::BalancedDecomposePow2Params;
 use akita_algebra::CyclotomicRing;
 use akita_challenges::SparseChallenge;
-use akita_error::AkitaError;
+use akita_error::{checked, AkitaError};
 use akita_types::SubfieldMultiplierOpeningPoint;
 use jolt_field::solinas::parallel::*;
 use jolt_field::{CanonicalEncoding, Field};
+use std::ops::Range;
+
+fn try_device_dense_decompose_fold<F: Field + CanonicalEncoding, const D: usize>(
+    poly: &DensePoly<F>,
+    live_ring_elems: usize,
+    challenges: &[SparseChallenge],
+    chunk_ranges: &[Range<usize>],
+    num_positions_per_block: usize,
+    num_digits: usize,
+    log_basis: u32,
+) -> Option<Result<Vec<DecomposeFoldWitness>, AkitaError>> {
+    if D == 0 {
+        return None;
+    }
+    let coeffs = as_fp128_slice(poly.field_coeffs())?;
+    let device = DECOMPOSE_FOLD_DEVICE.get()?;
+    let inner_width = checked::product([num_positions_per_block, num_digits])?;
+    if inner_width == 0
+        || chunk_ranges.is_empty()
+        || live_ring_elems == 0
+        || coeffs.len() < live_ring_elems.checked_mul(D)?
+    {
+        return None;
+    }
+    for range in chunk_ranges {
+        if range.start > range.end || range.end > challenges.len() {
+            return None;
+        }
+        let ring_start = range
+            .start
+            .checked_mul(num_positions_per_block)?
+            .min(live_ring_elems);
+        let ring_end = range
+            .end
+            .checked_mul(num_positions_per_block)?
+            .min(live_ring_elems);
+        if let Err(err) = ValidatedSparseChallenges::<D>::new(
+            &challenges[range.clone()],
+            ring_end - ring_start,
+            num_positions_per_block,
+        ) {
+            return Some(Err(err));
+        }
+    }
+    let mut storages: Vec<CenteredStorage> = (0..chunk_ranges.len())
+        .map(|_| CenteredStorage::zeroed_rows::<D>(inner_width))
+        .collect();
+    let mut out_slices: Vec<&mut [i32]> = storages
+        .iter_mut()
+        .map(CenteredStorage::as_mut_slice)
+        .collect();
+    let input = DenseDecomposeFoldInput {
+        coeffs,
+        device_cache: Some(poly.device_cache()),
+        live_ring_elems,
+        ring_d: D,
+        positions_per_block: num_positions_per_block,
+        num_digits,
+        log_basis,
+        challenges,
+        chunk_ranges,
+    };
+    // SAFETY: `DensePoly` is immutable after construction and declares `device_cache`
+    // before `coeffs`, so `device_cache` is dropped strictly before `coeffs` is freed.
+    let result = unsafe { device.dense_fp128_decompose_fold(&input, &mut out_slices) }?;
+    Some(result.and_then(|()| {
+        storages
+            .into_iter()
+            .map(DecomposeFoldWitness::from_centered_storage::<D>)
+            .collect()
+    }))
+}
 
 /// Reject a digit shape the dense fold kernels cannot run, before any cache
 /// build or decomposition setup can panic on it.
@@ -41,22 +118,32 @@ where
     ) -> Result<Vec<DecomposeFoldWitness>, AkitaError> {
         validate_digit_shape(num_digits, log_basis)?;
         let coeffs = self.nonzero_ring_coeffs::<D>()?;
+        if let Some(device_res) = try_device_dense_decompose_fold::<F, D>(
+            self,
+            coeffs.len(),
+            challenges,
+            chunk_ranges,
+            num_positions_per_block,
+            num_digits,
+            log_basis,
+        ) {
+            return device_res;
+        }
         let shape = DigitShape {
             num_digits,
             log_basis,
         };
-        let rows = if let Some((planes, basis)) = self.digit_planes_for::<D>(num_digits, log_basis)
-        {
-            element_partitioned_decompose_fold::<_, D>(
+        if let Some((planes, basis)) = self.digit_planes_for::<D>(num_digits, log_basis) {
+            element_partitioned_decompose_fold_witnesses::<_, D>(
                 &CachedDigits::new(planes, num_digits, basis)?,
                 challenges,
                 chunk_ranges,
                 num_positions_per_block,
                 shape,
-            )?
+            )
         } else {
             let params = BalancedDecomposePow2Params::new(num_digits, log_basis);
-            element_partitioned_decompose_fold::<_, D>(
+            element_partitioned_decompose_fold_witnesses::<_, D>(
                 &LiveRings {
                     coeffs,
                     params: &params,
@@ -66,12 +153,8 @@ where
                 chunk_ranges,
                 num_positions_per_block,
                 shape,
-            )?
-        };
-        Ok(rows
-            .into_iter()
-            .map(DecomposeFoldWitness::from_centered_rows)
-            .collect())
+            )
+        }
     }
 
     pub(crate) fn fold_blocks<const D: usize>(

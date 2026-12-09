@@ -1,9 +1,10 @@
 use super::balanced_decompose_centered_i32_i8_into;
 use super::witness_build as recursive_witness_builder;
+use crate::opaque::decompose_fold::CenteredStorage;
 use crate::opaque::DecomposeFoldWitness;
 use crate::opaque::*;
 use crate::opaque::{
-    FoldRelationKernel, FoldRelationOutput, OpeningBatchKernel, RelationQuotientRow,
+    FoldARows, FoldRelationKernel, FoldRelationOutput, OpeningBatchKernel, RelationQuotientRow,
 };
 use akita_algebra::CyclotomicRing;
 use akita_error::AkitaError;
@@ -232,45 +233,57 @@ impl<F: Field> CpuAcceptedFold<F> {
                 centered.len(),
             )));
         }
-        let plane_count = rows
-            .len()
-            .checked_mul(plan.num_digits_fold())
-            .ok_or_else(|| AkitaError::Internal("Z plane count overflow".into()))?;
-        let mut planes = vec![[0i8; D]; plane_count];
-        // Each row owns a disjoint `num_digits_fold`-wide plane window, so the
-        // decomposition is embarrassingly parallel and byte-identical either
-        // way. Keep the parallel form this path had before the kernel move.
         let num_digits_fold = plan.num_digits_fold();
         let log_basis_open = plan.log_basis_open();
-        cfg_iter!(rows)
-            .zip(cfg_chunks_mut!(&mut planes, num_digits_fold))
-            .for_each(|(row, row_planes)| {
-                balanced_decompose_centered_i32_i8_into(row, row_planes, log_basis_open);
-            });
+        let plane_count = rows
+            .len()
+            .checked_mul(num_digits_fold)
+            .ok_or_else(|| AkitaError::Internal("Z plane count overflow".into()))?;
+        let total_digits = plane_count
+            .checked_mul(D)
+            .ok_or_else(|| AkitaError::Internal("Z plane extent overflow".into()))?;
         let expected_planes = plan
             .num_positions_per_block()
             .checked_mul(plan.num_digits_inner())
-            .and_then(|count| count.checked_mul(plan.num_digits_fold()))
+            .and_then(|count| count.checked_mul(num_digits_fold))
             .ok_or_else(|| AkitaError::Internal("witness Z plane count overflow".into()))?;
         let range = plan.range();
-        if planes.len() != expected_planes || planes.as_flattened().len() != range.len() {
+        if plane_count != expected_planes || total_digits != range.len() {
             return Err(AkitaError::Internal(format!(
-                "fold Z plane extent mismatch: expected {}, actual {}",
+                "fold Z plane extent mismatch: expected {}, actual {total_digits}",
                 range.len(),
-                planes.as_flattened().len(),
             )));
         }
-        builder.write_at(range.start, planes.as_flattened())
+        let digits_per_row = num_digits_fold
+            .checked_mul(D)
+            .ok_or_else(|| AkitaError::Internal("Z row digit count overflow".into()))?;
+        if builder.write_aligned_rows_parallel(
+            range.start,
+            rows.len(),
+            digits_per_row,
+            |row_idx, scratch| {
+                let (row_planes, _) = scratch.as_chunks_mut::<D>();
+                balanced_decompose_centered_i32_i8_into(&rows[row_idx], row_planes, log_basis_open);
+            },
+        )? {
+            return Ok(());
+        }
+        let mut coefficients = vec![0i8; total_digits];
+        let (planes, _) = coefficients.as_chunks_mut::<D>();
+        cfg_iter!(rows)
+            .zip(cfg_chunks_mut!(planes, num_digits_fold))
+            .for_each(|(row, row_planes)| {
+                balanced_decompose_centered_i32_i8_into(row, row_planes, log_basis_open);
+            });
+        builder.write_at(range.start, &coefficients)
     }
 
-    pub(crate) fn a_relation_quotients<const D: usize>(
+    pub(crate) fn a_relation_rows_or_cyclic<const D: usize>(
         &self,
         backend: &crate::opaque::CpuBackend<F, impl Sized>,
         prepared: &crate::opaque::CpuPreparedSetup<F>,
         n_a: usize,
-        log_basis_open: u32,
-        log_basis_outer: u32,
-    ) -> Result<Vec<CyclotomicRing<F, D>>, AkitaError>
+    ) -> Result<(Vec<CyclotomicRing<F, D>>, bool), AkitaError>
     where
         F: CanonicalEncoding,
     {
@@ -282,26 +295,20 @@ impl<F: Field> CpuAcceptedFold<F> {
                 self.global.centered_coeffs_flat().len(),
             )));
         }
-        let rows = crate::arithmetic::ring_switch::relation_b_a_rows(
+        let (rows, is_cyclic) = crate::arithmetic::ring_switch::relation_a_rows_or_cyclic(
             backend,
             prepared,
-            &[],
             z,
+            self.global.centered_coeffs_page_aligned_bytes(),
             self.global.centered_inf_norm(),
-            RingSwitchRelationPlan {
-                n_d: 0,
-                n_b: 0,
-                n_a,
-                log_basis_open,
-                log_basis_outer,
-            },
+            n_a,
         )?;
-        if !rows.b_cyclic.is_empty() || rows.a_quotients.len() != n_a {
+        if rows.len() != n_a {
             return Err(AkitaError::Internal(
-                "A-relation kernel returned an unexpected B batch or A row count".into(),
+                "A-relation kernel returned an unexpected row count".into(),
             ));
         }
-        Ok(rows.a_quotients)
+        Ok((rows, is_cyclic))
     }
 
     pub(crate) fn z_consistency_high_half<const D: usize>(
@@ -367,14 +374,9 @@ where
     ) -> Result<FoldRelationOutput<F>, AkitaError> {
         let prepared = prepared
             .ok_or_else(|| AkitaError::Internal("fold relation requires prepared setup".into()))?;
-        let a_quotients = fold
-            .a_relation_quotients::<D>(
-                self,
-                prepared,
-                plan.n_a(),
-                plan.log_basis_open(),
-                plan.log_basis_outer(),
-            )?
+        let (raw_rows, is_cyclic) =
+            fold.a_relation_rows_or_cyclic::<D>(self, prepared, plan.n_a())?;
+        let converted = raw_rows
             .into_iter()
             .map(|row| {
                 RelationQuotientRow::new(
@@ -383,8 +385,13 @@ where
                 )
             })
             .collect::<Result<Vec<_>, AkitaError>>()?;
+        let a_rows = if is_cyclic {
+            FoldARows::Cyclic(converted)
+        } else {
+            FoldARows::Quotients(converted)
+        };
         let Some(trace) = plan.evaluation_trace() else {
-            return Ok(FoldRelationOutput::SubringCoefficientPacking { a_quotients });
+            return Ok(FoldRelationOutput::SubringCoefficientPacking { a_rows });
         };
         let consistency = if trace.multiplier_point().is_constant() {
             CyclotomicRing::<F, D>::zero()
@@ -397,7 +404,7 @@ where
             )?
         };
         Ok(FoldRelationOutput::EvaluationTrace {
-            a_quotients,
+            a_rows,
             z_consistency_high_half: RelationQuotientRow::new(
                 akita_params::RelationRowGeometry::native(D)?,
                 consistency.coefficients().to_vec(),
@@ -467,14 +474,14 @@ pub fn aggregate_decompose_fold_witnesses<const D: usize>(
     let first = first?;
     first.ensure_ring_dim::<D>()?;
     let row_count = first.row_count();
-    let mut centered_coeffs = first.into_centered_coeffs_flat();
+    let mut centered_coeffs = first.into_centered_storage();
 
     for witness in witnesses {
         let witness = witness?;
-        add_decompose_fold_witness::<D>(&mut centered_coeffs, row_count, &witness)?;
+        add_decompose_fold_witness::<D>(centered_coeffs.as_mut_slice(), row_count, &witness)?;
     }
 
-    DecomposeFoldWitness::from_centered_flat::<D>(centered_coeffs)
+    DecomposeFoldWitness::from_centered_storage::<D>(centered_coeffs)
 }
 
 fn add_decompose_fold_witness<const D: usize>(
@@ -509,11 +516,11 @@ fn aggregate_chunk_responses<const D: usize>(
     };
     first.ensure_ring_dim::<D>()?;
     let row_count = first.row_count();
-    let mut centered_coeffs = first.centered_coeffs_flat().to_vec();
+    let mut centered_coeffs = CenteredStorage::from_slice_aligned(first.centered_coeffs_flat());
     for witness in rest {
-        add_decompose_fold_witness::<D>(&mut centered_coeffs, row_count, witness)?;
+        add_decompose_fold_witness::<D>(centered_coeffs.as_mut_slice(), row_count, witness)?;
     }
-    DecomposeFoldWitness::from_centered_flat::<D>(centered_coeffs)
+    DecomposeFoldWitness::from_centered_storage::<D>(centered_coeffs)
 }
 
 /// Private CPU responses produced by one batch-fold dispatch.
@@ -685,22 +692,22 @@ where
             .a_relation_from_fold(Some(ctx.prepared()), self, plan)?;
         let (rows, consistency) = match &output {
             FoldRelationOutput::EvaluationTrace {
-                a_quotients,
+                a_rows,
                 z_consistency_high_half,
             } if matches!(
                 self.manifest.opening_method,
                 akita_params::OpeningMethod::EvaluationTrace
             ) =>
             {
-                (a_quotients, Some(z_consistency_high_half))
+                (a_rows.rows(), Some(z_consistency_high_half))
             }
-            FoldRelationOutput::SubringCoefficientPacking { a_quotients }
+            FoldRelationOutput::SubringCoefficientPacking { a_rows }
                 if matches!(
                     self.manifest.opening_method,
                     akita_params::OpeningMethod::SubringCoefficientPacking { .. }
                 ) =>
             {
-                (a_quotients, None)
+                (a_rows.rows(), None)
             }
             _ => {
                 return Err(AkitaError::Internal(

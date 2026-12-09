@@ -62,14 +62,26 @@ impl RangePoly {
         sums: &TaylorSums<E>,
         linear: LinearSum,
     ) -> OmittedConstantPoly<E> {
-        let mut coefficients: Vec<E> = sums
-            .iter()
+        self.round_poly_from_reduced(sums.iter().copied().map(E::reduce_product), linear)
+    }
+
+    pub(super) fn round_poly_from_reduced<E: Field + Ring>(
+        &self,
+        sums: impl IntoIterator<Item = E>,
+        linear: LinearSum,
+    ) -> OmittedConstantPoly<E> {
+        let mut sums = sums.into_iter();
+        let first = sums
+            .next()
+            .expect("direct range polynomial has a linear term");
+        let mut coefficients: Vec<E> = std::iter::once(first)
+            .chain(sums)
             .zip(self.taylor_factors())
-            .map(|(&sum, &factor)| E::from_u64(factor) * E::reduce_product(sum))
+            .map(|(sum, &factor)| E::from_u64(factor) * sum)
             .collect();
         if let LinearSum::RangeDifference = linear {
             let higher: E = coefficients[1..].iter().copied().sum();
-            coefficients[0] = E::reduce_product(sums[0]) - higher;
+            coefficients[0] = first - higher;
         }
         OmittedConstantPoly::new(coefficients)
     }
@@ -87,11 +99,13 @@ pub(crate) type TaylorSums<E> = [<E as Unreduced>::Product; MAX_DIRECT_RANGE_COE
 /// `shifted delta^3` and `delta^4`, before their integer factors. Quadratic
 /// checks use neither `shifted` nor `second`.
 #[derive(Clone, Copy)]
-pub(crate) struct OctetClassTerms<E> {
-    pub(crate) value: E,
-    shifted: E,
+pub struct OctetClassTerms<E> {
+    /// Folded range-image value.
+    pub value: E,
+    /// `value - 5`.
+    pub shifted: E,
     /// `shifted^2 - 7`.
-    second: E,
+    pub second: E,
 }
 
 impl RangePoly {
@@ -141,6 +155,9 @@ impl RangePoly {
         range_image_delta: E,
         weight: E,
     ) {
+        if range_image_delta.is_zero() {
+            return;
+        }
         let weighted_delta = weight * range_image_delta;
         match self {
             Self::Quadratic => {

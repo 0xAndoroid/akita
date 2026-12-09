@@ -5,15 +5,21 @@
 //! `S(i, y) * setup_index_weight(i) * alpha(y)` without materializing the full
 //! `setup_index_weight(i) * alpha(y)` table.
 
+pub(in crate::opaque::sumcheck) mod device;
 pub(super) mod product_table;
 #[cfg(test)]
 mod session_tests;
 pub(super) mod utils;
 
+pub use device::{
+    Stage3ContractCoeffsInput, Stage3ContractIndicesInput, Stage3SetupDevice, STAGE3_SETUP_DEVICE,
+};
+
+use crate::arithmetic::PinnedSetupMatrix;
 use crate::opaque::OperationBinding;
 use crate::opaque::{CpuBackend, OpaqueStage3Kernel, Stage3Request};
 use akita_algebra::eq_poly::EqPolynomial;
-use akita_algebra::ring::scalar_powers;
+use akita_algebra::ring::{scalar_powers, scalar_powers_with_stride};
 use jolt_poly::UnivariatePoly;
 
 use akita_error::AkitaError;
@@ -21,10 +27,11 @@ use akita_params::{CommittedGroupParams, RelationAddressGeometry};
 use akita_serialization::AkitaSerialize;
 use akita_sumcheck::SumcheckKernel;
 use akita_types::{
-    ensure_setup_envelope, setup_prefix_coverage_eval_len, shared_setup_fold_gadget,
-    AkitaExpandedSetup, FpExtEncoding, PreparedRelationAddress, RingRelationInstance,
-    SetupContributionGroupInputs, SetupContributionPlan,
+    ensure_setup_envelope, setup_prefix_coverage_eval_len, shared_setup_fold_gadget, FpExtEncoding,
+    PreparedRelationAddress, RingRelationInstance, SetupContributionGroupInputs,
+    SetupContributionPlan,
 };
+use jolt_field::solinas::parallel::*;
 use jolt_field::{CanonicalEncoding, ExtField, Field, MulBaseUnreduced, Ring};
 use product_table::{SetupProductSource, SetupProductSumcheck};
 use std::sync::Arc;
@@ -128,7 +135,11 @@ where
                 "Stage 3 parameters differ from the admitted proof".into(),
             ));
         }
-        let expanded = Arc::clone(&self.prepared()?.expanded);
+        // Scope the Metal setup pin to this Stage-3 session so 256 MiB is not held
+        // pinned across Stages 0..7 of subsequent warm proofs.
+        let pinned_setup = Arc::new(PinnedSetupMatrix::new(Arc::clone(
+            &self.prepared()?.expanded,
+        )));
         let setup_coefficient_bits = request
             .address_geometry
             .relation_coefficient_variable_count();
@@ -142,7 +153,7 @@ where
                 )
             })?;
         let setup = build_setup_product_term(
-            expanded,
+            pinned_setup,
             request.prefix,
             request.parameters,
             request.next_parameters,
@@ -206,7 +217,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn build_setup_product_term<F, E>(
-    expanded: Arc<AkitaExpandedSetup<F>>,
+    pinned_setup: Arc<PinnedSetupMatrix<F>>,
     prefix: &akita_params::SetupPrefixSlotId,
     lp: &CommittedGroupParams,
     next_fold_level_params: &CommittedGroupParams,
@@ -217,10 +228,10 @@ fn build_setup_product_term<F, E>(
     relation_address_geometry: RelationAddressGeometry,
 ) -> Result<SetupProductSumcheck<F, E>, AkitaError>
 where
-    F: Field + CanonicalEncoding + akita_serialization::AkitaSerialize,
-    E: FpExtEncoding<F> + Ring + ExtField<F> + MulBaseUnreduced<F> + AkitaSerialize,
+    F: Field + CanonicalEncoding + AkitaSerialize + 'static,
+    E: FpExtEncoding<F> + Ring + ExtField<F> + MulBaseUnreduced<F> + AkitaSerialize + 'static,
 {
-    let (geometry, mut setup_index_weight, alpha_pows) = {
+    let (geometry, setup_index_weight, alpha_pows) = {
         let _span = tracing::info_span!("stage3_setup_weights_prepare").entered();
         let plan = prepare_setup_contribution_plan::<F, E>(
             relation,
@@ -230,9 +241,17 @@ where
             relation_address_geometry,
         )?;
         let geometry = plan.projection_geometry();
-        let alpha_pows = scalar_powers(alpha, geometry.alpha_power_len());
-        let setup_index_weight = plan.materialize_setup_index_weights(alpha)?;
-        (geometry, setup_index_weight, alpha_pows)
+        let setup_idx_len = geometry
+            .required()
+            .checked_next_power_of_two()
+            .ok_or_else(|| {
+                AkitaError::InvalidSetup("setup product index length overflow".into())
+            })?;
+        let (alpha_pows, setup_index_weight) =
+            cfg_join!(|| scalar_powers(alpha, geometry.alpha_power_len()), || {
+                materialize_setup_index_weights_fast(&plan, alpha, setup_idx_len)
+            });
+        (geometry, setup_index_weight?, alpha_pows)
     };
 
     let active_weight_rows = geometry.required();
@@ -243,7 +262,8 @@ where
         ring_dim = ring_d,
     )
     .entered();
-    ensure_setup_envelope(expanded.as_ref(), active_weight_rows, ring_d)?;
+    let expanded = pinned_setup.expanded.as_ref();
+    ensure_setup_envelope(expanded, active_weight_rows, ring_d)?;
     let natural_field_len = geometry.natural_field_len();
     let selected_slot_id = next_fold_level_params.setup_prefix().ok_or_else(|| {
         AkitaError::InvalidSetup("Stage 3 requires a selected setup-prefix slot".to_string())
@@ -267,16 +287,13 @@ where
     // setup weight is zero after `active_weight_rows`, but the committed and
     // opened setup source is the actual full power-of-two prefix.
     let setup_field = expanded.shared_matrix().as_field_slice();
-    let setup_idx_len = active_weight_rows
-        .checked_next_power_of_two()
-        .ok_or_else(|| AkitaError::InvalidSetup("setup product index length overflow".into()))?;
+    let setup_idx_len = setup_index_weight.len();
     if setup_idx_len > setup_eval_len {
         return Err(AkitaError::InvalidSetup(
             "setup product exceeds selected setup view".to_string(),
         ));
     }
 
-    setup_index_weight.resize(setup_idx_len, E::zero());
     let source_len = setup_idx_len
         .checked_mul(ring_d)
         .ok_or_else(|| AkitaError::InvalidSetup("setup product source length overflow".into()))?;
@@ -286,11 +303,263 @@ where
     drop(_source_span);
 
     SetupProductSumcheck::new(
-        SetupProductSource::Expanded(expanded),
+        SetupProductSource::Expanded(pinned_setup),
         active_weight_rows,
         setup_index_weight,
         alpha_pows.to_vec(),
     )
+}
+
+struct RoleStride<E: Field> {
+    ratio: usize,
+    shift: u32,
+    mask: usize,
+    scale: Option<Vec<E>>,
+}
+
+impl<E: Field> RoleStride<E> {
+    fn new(
+        ratio: usize,
+        role_dim: usize,
+        base_ring_dim: usize,
+        alpha: E,
+    ) -> Result<Self, AkitaError> {
+        if !ratio.is_power_of_two() {
+            return Err(AkitaError::InvalidSetup(
+                "setup projection ratio must be a power of two".into(),
+            ));
+        }
+        let dim_ratio = role_dim
+            .checked_div(base_ring_dim)
+            .filter(|count| *count != 0 && role_dim.is_multiple_of(base_ring_dim))
+            .ok_or_else(|| {
+                AkitaError::InvalidSetup(
+                    "setup role dimension does not decompose over its base ring".into(),
+                )
+            })?;
+        let scale = if dim_ratio == 1 {
+            None
+        } else {
+            Some(scalar_powers_with_stride(alpha, base_ring_dim, dim_ratio)?)
+        };
+        Ok(Self {
+            ratio,
+            shift: ratio.trailing_zeros(),
+            mask: ratio - 1,
+            scale,
+        })
+    }
+
+    #[inline(always)]
+    fn add_chunk(
+        &self,
+        chunk: &mut [E],
+        chunk_start: usize,
+        footprint: usize,
+        mut term_at: impl FnMut(usize) -> Option<E>,
+    ) {
+        let limit = footprint
+            .saturating_mul(self.ratio)
+            .min(chunk_start + chunk.len());
+        if chunk_start >= limit {
+            return;
+        }
+        let sub = &mut chunk[..limit - chunk_start];
+        let mut idx = chunk_start >> self.shift;
+        let mut lane = chunk_start & self.mask;
+        let scale = self.scale.as_deref();
+        let mut cur = term_at(idx);
+        for slot in sub {
+            if let Some(term) = cur {
+                *slot += match scale {
+                    Some(sc) => sc[lane] * term,
+                    None => term,
+                };
+            }
+            lane += 1;
+            if lane == self.ratio {
+                lane = 0;
+                idx += 1;
+                cur = (idx < footprint).then(|| term_at(idx)).flatten();
+            }
+        }
+    }
+}
+
+struct PreparedGroupWeights<'a, E: Field> {
+    d: RoleStride<E>,
+    d_col_start: usize,
+    d_col_end: usize,
+    e_eq: Vec<E>,
+    b: RoleStride<E>,
+    b_footprint: usize,
+    physical_b_weights: Vec<E>,
+    a: RoleStride<E>,
+    a_footprint: usize,
+    z_cols: usize,
+    a_row_weights: &'a [E],
+    z_eq: Vec<E>,
+}
+
+/// Fast parallel materialization of `plan.materialize_setup_index_weights(alpha)`
+/// padded directly to `padded_len >= plan.required()`.
+pub(crate) fn materialize_setup_index_weights_fast<E: Field>(
+    plan: &SetupContributionPlan<E>,
+    alpha: E,
+    padded_len: usize,
+) -> Result<Vec<E>, AkitaError> {
+    let required = plan.required();
+    if padded_len < required {
+        return Err(AkitaError::InvalidSize {
+            expected: required,
+            actual: padded_len,
+        });
+    }
+    let base_ring_dim = plan.projection_geometry().base_ring_dim();
+    let d_rows = plan.d_rows();
+    let d_physical_cols = plan.d_physical_cols();
+    let d_weights = plan.d_weights();
+    let d_footprint = d_rows
+        .checked_mul(d_physical_cols)
+        .ok_or_else(|| AkitaError::InvalidSetup("setup D footprint overflow".into()))?;
+    if d_rows > d_weights.len() {
+        return Err(AkitaError::InvalidSetup(
+            "setup D row count exceeds weight table".into(),
+        ));
+    }
+
+    let groups = plan.groups();
+    let prepared_groups: Vec<PreparedGroupWeights<'_, E>> = cfg_iter!(groups)
+        .map(|group| -> Result<PreparedGroupWeights<'_, E>, AkitaError> {
+            let dims = group.role_dims();
+            let a = RoleStride::new(group.a_ratio(), dims.d_a(), base_ring_dim, alpha)?;
+            let b = RoleStride::new(group.b_ratio(), dims.d_b(), base_ring_dim, alpha)?;
+            let d = RoleStride::new(group.d_ratio(), dims.d_d(), base_ring_dim, alpha)?;
+            let d_col_range = group.d_col_range();
+            let (z_eq_res, (b_res, e_eq_res)) = cfg_join!(
+                || plan.materialize_role_tensor_weights(
+                    group.a_relation_ratio(),
+                    group.a_tensors(),
+                    group.z_cols(),
+                    alpha,
+                ),
+                || cfg_join!(
+                    || {
+                        let t_eq = plan.materialize_role_tensor_weights(
+                            group.b_relation_ratio(),
+                            group.physical_b().relation_tensors(),
+                            group.physical_b().logical_input_width(),
+                            alpha,
+                        )?;
+                        group.physical_b().contract_logical_column_weights(&t_eq)
+                    },
+                    || plan.materialize_role_tensor_weights(
+                        group.d_relation_ratio(),
+                        group.d_tensors(),
+                        d_col_range.len(),
+                        alpha,
+                    )
+                )
+            );
+            let (z_eq, physical_b_weights, e_eq) = (z_eq_res?, b_res?, e_eq_res?);
+            let b_footprint = group.physical_b().physical_footprint()?;
+            if b_footprint > physical_b_weights.len() {
+                return Err(AkitaError::Internal(
+                    "setup B index exceeds the physical B weight table".into(),
+                ));
+            }
+            let z_cols = group.z_cols();
+            let n_a = group.n_a();
+            let a_footprint = n_a
+                .checked_mul(z_cols)
+                .ok_or_else(|| AkitaError::InvalidSetup("setup A footprint overflow".into()))?;
+            let a_row_weights = group.a_row_weights();
+            if n_a > a_row_weights.len() || z_cols > z_eq.len() {
+                return Err(AkitaError::Internal(
+                    "setup A index exceeds its row or column weight table".into(),
+                ));
+            }
+            if d_col_range.len() > e_eq.len() {
+                return Err(AkitaError::Internal(
+                    "setup D column exceeds the E column weight table".into(),
+                ));
+            }
+            Ok(PreparedGroupWeights {
+                d,
+                d_col_start: d_col_range.start,
+                d_col_end: d_col_range.end,
+                e_eq,
+                b,
+                b_footprint,
+                physical_b_weights,
+                a,
+                a_footprint,
+                z_cols,
+                a_row_weights,
+                z_eq,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut out = vec![E::zero(); padded_len];
+    if required == 0 || prepared_groups.is_empty() {
+        return Ok(out);
+    }
+
+    const CHUNK_LEN: usize = 4096;
+    let fill_chunk = |chunk_start: usize, chunk: &mut [E]| {
+        for gw in &prepared_groups {
+            if d_footprint > 0 && d_physical_cols > 0 && gw.d_col_start < gw.d_col_end {
+                let mut d_row = (chunk_start >> gw.d.shift) / d_physical_cols;
+                let mut d_col = (chunk_start >> gw.d.shift) % d_physical_cols;
+                let mut first = true;
+                gw.d.add_chunk(chunk, chunk_start, d_footprint, |_| {
+                    if !first {
+                        d_col += 1;
+                        if d_col == d_physical_cols {
+                            d_col = 0;
+                            d_row += 1;
+                        }
+                    }
+                    first = false;
+                    (d_col >= gw.d_col_start && d_col < gw.d_col_end)
+                        .then(|| d_weights[d_row] * gw.e_eq[d_col - gw.d_col_start])
+                });
+            }
+            if gw.b_footprint > 0 {
+                gw.b.add_chunk(chunk, chunk_start, gw.b_footprint, |idx| {
+                    Some(gw.physical_b_weights[idx])
+                });
+            }
+            if gw.a_footprint > 0 && gw.z_cols > 0 {
+                let mut a_row = (chunk_start >> gw.a.shift) / gw.z_cols;
+                let mut a_col = (chunk_start >> gw.a.shift) % gw.z_cols;
+                let mut first = true;
+                gw.a.add_chunk(chunk, chunk_start, gw.a_footprint, |_| {
+                    if !first {
+                        a_col += 1;
+                        if a_col == gw.z_cols {
+                            a_col = 0;
+                            a_row += 1;
+                        }
+                    }
+                    first = false;
+                    Some(gw.a_row_weights[a_row] * gw.z_eq[a_col])
+                });
+            }
+        }
+    };
+
+    let active = &mut out[..required];
+    if required >= CHUNK_LEN * 2 {
+        cfg_chunks_mut!(active, CHUNK_LEN)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| fill_chunk(chunk_idx * CHUNK_LEN, chunk));
+    } else {
+        fill_chunk(0, active);
+    }
+
+    Ok(out)
 }
 
 /// Build the stage-3 setup-contribution plan from local prover inputs.

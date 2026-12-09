@@ -360,8 +360,6 @@ impl<F: Field> FoldEvaluationTracePlan<'_, F> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ValidatedFoldRelationPlan<'a, F: Field> {
     n_a: usize,
-    log_basis_open: u32,
-    log_basis_outer: u32,
     evaluation_trace: Option<FoldEvaluationTracePlan<'a, F>>,
 }
 
@@ -369,8 +367,6 @@ impl<'a, F: Field> ValidatedFoldRelationPlan<'a, F> {
     pub(crate) fn new(
         opening_method: akita_params::OpeningMethod,
         n_a: usize,
-        log_basis_open: u32,
-        log_basis_outer: u32,
         evaluation_trace: Option<(&'a RingMultiplierOpeningPoint<F>, usize, usize, u32)>,
     ) -> Result<Self, AkitaError> {
         let expects_trace = matches!(opening_method, akita_params::OpeningMethod::EvaluationTrace);
@@ -398,20 +394,12 @@ impl<'a, F: Field> ValidatedFoldRelationPlan<'a, F> {
             .transpose()?;
         Ok(Self {
             n_a,
-            log_basis_open,
-            log_basis_outer,
             evaluation_trace,
         })
     }
 
     pub(crate) const fn n_a(&self) -> usize {
         self.n_a
-    }
-    pub(crate) const fn log_basis_open(&self) -> u32 {
-        self.log_basis_open
-    }
-    pub(crate) const fn log_basis_outer(&self) -> u32 {
-        self.log_basis_outer
     }
     pub(crate) const fn evaluation_trace(&self) -> Option<FoldEvaluationTracePlan<'a, F>> {
         self.evaluation_trace

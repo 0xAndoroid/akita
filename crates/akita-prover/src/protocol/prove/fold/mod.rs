@@ -1,11 +1,11 @@
 use super::*;
 use crate::backend::OperationCtx;
-use crate::backend::{EvaluationTraceDescription, Stage2OpeningDescription};
+use crate::backend::{EvaluationTraceDescription, RelationWeightRequest, Stage2OpeningDescription};
 use akita_transcript::ChallengeCodec;
 use akita_types::GrindingReplay;
 use jolt_field::AdditiveGroup;
 
-use akita_params::{InnerCommitSecurityRoute, OpeningClaimsLayout};
+use akita_params::{GrindingSite, InnerCommitSecurityRoute, OpeningClaimsLayout};
 use akita_types::{
     batch_l2_virtual_evaluations, CoefficientPackingBatchSemantics, DigitRangeEqualityPoint,
     OpeningFamily, PhysicalResponsePlan, RelationRangeImagePlan,
@@ -743,24 +743,6 @@ where
         rs.alpha,
         instance.rhs(),
     )?;
-    let Stage1ProveOutput {
-        point: stage1_point,
-        range_image_evaluation,
-        physical_l2,
-    } = prove_stage1::<F, E, _>(
-        &consumer_ctx,
-        grinding,
-        fold_level,
-        &mut rs,
-        lp,
-        &relation_range_image_plan,
-    )?;
-    let physical_l2 = prepare_physical_l2_batch::<F, E>(grinding, level, physical_l2)?;
-    let compression = prepare_stage2_compression::<F, E, _>(grinding, level, &mut rs)?;
-    let batching_coeff =
-        grinding.grinded_ext_challenge::<E>(akita_params::GrindingSite::Stage2Batch {
-            level: fold_level,
-        })?;
     let (linear_terms, scalar_opening_claim) = prepare_relation_sumcheck::<F, E, _>(
         lp,
         &opening_batch,
@@ -785,6 +767,37 @@ where
             .clone()
             .unwrap_or_else(|| instance.gamma().iter().copied().map(E::lift_base).collect()),
     };
+    let relation = RelationWeightRequest {
+        relation: &instance,
+        parameters: lp,
+        alpha,
+        tau1: &tau1,
+        claim_coefficients: &relation_coefficients,
+        opening_source_len: next_opening_source_len,
+        opening_ring_dimension: next_opening_ring_dim,
+        relation_plan: &relation_range_image_plan,
+        groups: &relation_groups,
+    };
+    let (stage2_preparation, stage1) = backend.prepare_stage2(&relation, &linear_terms, || {
+        prove_stage1::<F, E, _>(
+            &consumer_ctx,
+            grinding,
+            fold_level,
+            &mut rs,
+            lp,
+            &relation_range_image_plan,
+        )
+    });
+    let Stage1ProveOutput {
+        point: stage1_point,
+        range_image_evaluation,
+        physical_l2,
+    } = stage1?;
+    let stage2_preparation = stage2_preparation?;
+    let physical_l2 = prepare_physical_l2_batch::<F, E>(grinding, level, physical_l2)?;
+    let compression = prepare_stage2_compression::<F, E, _>(grinding, level, &mut rs)?;
+    let batching_coeff =
+        grinding.grinded_ext_challenge::<E>(GrindingSite::Stage2Batch { level: fold_level })?;
     let Stage2ProveOutput {
         challenges: sumcheck_challenges,
         witness_evaluation: w_eval,
@@ -799,20 +812,10 @@ where
         relation_claim,
         compression,
         physical_l2,
-        linear_terms,
         scalar_opening_claim,
         &relation_range_image_plan,
-        crate::backend::RelationWeightRequest {
-            relation: &instance,
-            parameters: lp,
-            alpha,
-            tau1: &tau1,
-            claim_coefficients: &relation_coefficients,
-            opening_source_len: next_opening_source_len,
-            opening_ring_dimension: next_opening_ring_dim,
-            relation_plan: &relation_range_image_plan,
-            groups: &relation_groups,
-        },
+        relation,
+        stage2_preparation,
         setup_batch
             .filter(|_| next_params.setup_contribution_mode() == SetupContributionMode::Direct),
     )?;

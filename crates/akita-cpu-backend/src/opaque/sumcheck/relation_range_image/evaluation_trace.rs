@@ -12,6 +12,7 @@ use jolt_field::solinas::parallel::*;
 use jolt_field::Field;
 
 use super::coefficient_packing_terms::{CpuCoefficientPackingSource, CpuCoefficientPackingTerms};
+use crate::opaque::EvaluationTraceDescription;
 
 /// One contiguous physical opening-digit run for a claim inside one witness chunk.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,9 +48,9 @@ pub(crate) struct EvaluationTraceWeights<E: Field> {
 
 /// Build one canonical prover term per opening claim and witness chunk.
 pub(crate) fn build_evaluation_trace_weights<E: Field>(
-    inputs: crate::opaque::EvaluationTraceDescription<'_, E>,
+    inputs: &EvaluationTraceDescription<'_, E>,
 ) -> Result<EvaluationTraceWeights<E>, AkitaError> {
-    let group_parameters = inputs.group_parameters;
+    let group_parameters = &inputs.group_parameters;
     let mut terms = Vec::with_capacity(inputs.claim_coefficients.len());
     for parameters in group_parameters {
         let group_index = parameters.group_index();

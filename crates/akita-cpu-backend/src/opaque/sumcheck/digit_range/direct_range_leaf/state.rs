@@ -17,6 +17,7 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
     /// Returns an error if the plan has product stages, if any declared
     /// width overflows, or if the witness or `tau0` length disagrees with
     /// the declared `(live_x_cols, col_bits, ring_bits)` shape.
+    #[cfg(test)]
     pub(crate) fn new(
         digit_witness: PackedSignedDigits,
         tau0: &[E],
@@ -24,6 +25,26 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
         live_x_cols: usize,
         col_bits: usize,
         ring_bits: usize,
+    ) -> Result<Self, AkitaError> {
+        Self::new_with_device(
+            digit_witness,
+            tau0,
+            plan,
+            live_x_cols,
+            col_bits,
+            ring_bits,
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_device(
+        digit_witness: PackedSignedDigits,
+        tau0: &[E],
+        plan: DigitRangePlan,
+        live_x_cols: usize,
+        col_bits: usize,
+        ring_bits: usize,
+        device_factory: Option<RangeDeviceFactory<E>>,
     ) -> Result<Self, AkitaError> {
         let basis = plan.basis();
         let range_poly = RangePoly::new(basis)?;
@@ -75,6 +96,7 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
                     &split_eq,
                     basis,
                     range_poly,
+                    device_factory,
                 )?)
             } else {
                 // Ring bits are low: retain only the flat live prefix, just as
@@ -113,9 +135,11 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
                     range_image.len(),
                 ))),
             },
-            LowBasisRangeImageStorage::OctetPrefix(_) => Err(AkitaError::Internal(
-                "range image stayed in the octet prefix after the final fold".into(),
-            )),
+            LowBasisRangeImageStorage::OctetPrefix(_) | LowBasisRangeImageStorage::Device(_) => {
+                Err(AkitaError::Internal(
+                    "range image was not handed off before the final fold".into(),
+                ))
+            }
         }
     }
 

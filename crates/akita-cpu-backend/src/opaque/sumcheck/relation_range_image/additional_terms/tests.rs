@@ -355,3 +355,57 @@ fn construction_rejects_unsorted_linear_weights() {
     )
     .is_err());
 }
+
+#[test]
+fn round_message_compact_decoded_matches_folded_oracle_across_strides_and_tail() {
+    // Domain 2^7 = 128, live witness 107 (partial tail across every stride 2..=32).
+    let domain_len = 128usize;
+    let digits: Vec<i8> = (0..107)
+        .map(|i| match i % 7 {
+            0 => -4,
+            1 => 3,
+            2 => 0,
+            3 => -1,
+            4 => 2,
+            5 => -3,
+            _ => 1,
+        })
+        .collect();
+    let packed_witness = packed(&digits);
+    let linear: Vec<(usize, F)> = (0..domain_len)
+        .step_by(3)
+        .map(|i| (i, F::from_u64(17 + 5 * i as u64)))
+        .collect();
+    let mut terms = AdditionalRelationTerms::new(
+        &packed_witness,
+        domain_len,
+        linear,
+        &[4..19, 96..115],
+        &equality_point(domain_len),
+        F::from_u64(29),
+    )
+    .unwrap();
+    let mut folded_witness: Vec<F> = digits
+        .iter()
+        .map(|&d| F::from_i64(i64::from(d)))
+        .chain(std::iter::repeat_n(F::zero(), domain_len - digits.len()))
+        .collect();
+    let challenges = [
+        F::from_u64(7),
+        F::from_u64(13),
+        F::from_u64(19),
+        F::from_u64(23),
+        F::from_u64(31),
+    ];
+    let mut bound = Vec::new();
+    for &r in &challenges {
+        terms.bind(r);
+        akita_sumcheck::fold_evals_in_place(&mut folded_witness, r);
+        bound.push(r);
+        let compact = terms.round_message_compact(packed_witness.view(), &bound);
+        let expected = terms.round_message_folded(&folded_witness);
+        assert_eq!(compact.at_one, expected.at_one);
+        assert_eq!(compact.quadratic, expected.quadratic);
+        assert_eq!(compact.cubic, expected.cubic);
+    }
+}

@@ -1,6 +1,23 @@
 use super::*;
-use crate::opaque::sumcheck::{single_row_tile_pairs, sum_partials};
+use crate::opaque::sumcheck::{
+    assume_initialized_fold_output, parallel_tasks, single_row_tile_pairs, sum_partials,
+    uninitialized_fold_output,
+};
 use jolt_poly::OmittedConstantPoly;
+
+/// Choose a pair tile width small enough to saturate all workers even when the
+/// split-equality inner block is wide.
+#[inline]
+fn live_prefix_tile_pairs(live_pairs: usize, block_size: usize) -> usize {
+    const MIN_SUBBLOCK_TILE_PAIRS: usize = 256;
+    single_row_tile_pairs(block_size)
+        .min(
+            live_pairs
+                .div_ceil(parallel_tasks(2))
+                .max(MIN_SUBBLOCK_TILE_PAIRS),
+        )
+        .max(1)
+}
 
 /// Accumulate the weighted sums of pairs `tile` of a flat live-prefix table.
 ///
@@ -12,27 +29,28 @@ fn accumulate_live_prefix_tile<E: Field + Unreduced>(
     num_coeffs_q: usize,
     e_first: &[E],
     e_second: &[E],
-    block_size: usize,
     tile: Range<usize>,
     mut entry: impl FnMut(usize, E, &mut TaylorSums<E>),
 ) -> TaylorSums<E> {
     debug_assert!(num_coeffs_q <= MAX_DIRECT_RANGE_COEFFICIENTS);
     let num_first = e_first.len();
+    let first_mask = num_first - 1;
     let first_bits = num_first.trailing_zeros();
     let mut tile_accumulator = [E::Product::zero(); MAX_DIRECT_RANGE_COEFFICIENTS];
     let mut block_start = tile.start;
     while block_start < tile.end {
-        let block_end = (block_start + block_size).min(tile.end);
+        let high = block_start >> first_bits;
+        let block_end = ((high + 1) << first_bits).min(tile.end);
         let mut block_accumulator = [E::Product::zero(); MAX_DIRECT_RANGE_COEFFICIENTS];
         for pair_index in block_start..block_end {
             entry(
                 pair_index,
-                e_first[pair_index & (num_first - 1)],
+                e_first[pair_index & first_mask],
                 &mut block_accumulator,
             );
         }
 
-        let equality_suffix = e_second[block_start >> first_bits];
+        let equality_suffix = e_second[high];
         for (total, block) in tile_accumulator
             .iter_mut()
             .zip(block_accumulator)
@@ -63,8 +81,18 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
         debug_assert!(self.rounds_completed < self.num_vars);
         let (e_first, e_second) = self.split_eq.remaining_eq_tables();
         let block_size = e_first.len().min(live_pairs);
-        let tile_pairs = single_row_tile_pairs(block_size);
+        let tile_pairs = live_prefix_tile_pairs(live_pairs, block_size);
         let num_coeffs_q = self.range_poly.num_coefficients();
+        const MIN_PARALLEL_LIVE_PAIRS: usize = 2048;
+        if live_pairs < MIN_PARALLEL_LIVE_PAIRS {
+            return accumulate_live_prefix_tile(
+                num_coeffs_q,
+                e_first,
+                e_second,
+                0..live_pairs,
+                entries_for_tile(0..live_pairs),
+            );
+        }
         let tile_accumulators: Vec<_> = cfg_into_iter!(0..live_pairs.div_ceil(tile_pairs))
             .map(|tile| {
                 let tile_start = tile * tile_pairs;
@@ -73,7 +101,6 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
                     num_coeffs_q,
                     e_first,
                     e_second,
-                    block_size,
                     tile_start..tile_end,
                     entries_for_tile(tile_start..tile_end),
                 )
@@ -100,45 +127,70 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
         let live_pairs = next_live.div_ceil(2);
         let (e_first, e_second) = self.split_eq.remaining_eq_tables();
         let block_size = e_first.len().min(live_pairs);
-        let tile_pairs = single_row_tile_pairs(block_size);
+        let tile_pairs = live_prefix_tile_pairs(live_pairs, block_size);
         let precomputation = &self.range_poly;
         let num_coeffs_q = precomputation.num_coefficients();
-        let mut out = vec![E::zero(); next_live];
-        let tile_accumulators: Vec<_> = cfg_chunks_mut!(out, 2 * tile_pairs)
-            .enumerate()
-            .map(|(tile, tile_out)| {
-                let tile_start = tile * tile_pairs;
-                let tile_end = tile_start + tile_out.len().div_ceil(2);
-                let entry_start = 2 * tile_start;
-                let mut fold = folds_for_tile(entry_start..entry_start + tile_out.len());
-                accumulate_live_prefix_tile(
-                    num_coeffs_q,
-                    e_first,
-                    e_second,
-                    block_size,
-                    tile_start..tile_end,
-                    |pair, weight, sums| {
-                        let local_left = 2 * (pair - tile_start);
-                        let left = fold(entry_start + local_left);
-                        tile_out[local_left] = left;
-                        let right = if local_left + 1 < tile_out.len() {
-                            let right = fold(entry_start + local_left + 1);
-                            tile_out[local_left + 1] = right;
-                            right
-                        } else {
-                            E::zero()
-                        };
-                        precomputation.accumulate_entry_terms(sums, left, right - left, weight);
-                    },
-                )
-            })
-            .collect();
+        let mut out = uninitialized_fold_output(next_live);
+        const MIN_PARALLEL_LIVE_PAIRS: usize = 2048;
+        let sums = if live_pairs < MIN_PARALLEL_LIVE_PAIRS {
+            let mut fold = folds_for_tile(0..next_live);
+            accumulate_live_prefix_tile(
+                num_coeffs_q,
+                e_first,
+                e_second,
+                0..live_pairs,
+                |pair, weight, sums| {
+                    let local_left = 2 * pair;
+                    let left = fold(local_left);
+                    let _ = out[local_left].write(left);
+                    let right = if local_left + 1 < next_live {
+                        let right = fold(local_left + 1);
+                        let _ = out[local_left + 1].write(right);
+                        right
+                    } else {
+                        E::zero()
+                    };
+                    precomputation.accumulate_entry_terms(sums, left, right - left, weight);
+                },
+            )
+        } else {
+            let tile_accumulators: Vec<_> = cfg_chunks_mut!(out, 2 * tile_pairs)
+                .enumerate()
+                .map(|(tile, tile_out)| {
+                    let tile_start = tile * tile_pairs;
+                    let tile_end = tile_start + tile_out.len().div_ceil(2);
+                    let entry_start = 2 * tile_start;
+                    let mut fold = folds_for_tile(entry_start..entry_start + tile_out.len());
+                    accumulate_live_prefix_tile(
+                        num_coeffs_q,
+                        e_first,
+                        e_second,
+                        tile_start..tile_end,
+                        |pair, weight, sums| {
+                            let local_left = 2 * (pair - tile_start);
+                            let left = fold(entry_start + local_left);
+                            let _ = tile_out[local_left].write(left);
+                            let right = if local_left + 1 < tile_out.len() {
+                                let right = fold(entry_start + local_left + 1);
+                                let _ = tile_out[local_left + 1].write(right);
+                                right
+                            } else {
+                                E::zero()
+                            };
+                            precomputation.accumulate_entry_terms(sums, left, right - left, weight);
+                        },
+                    )
+                })
+                .collect();
+            sum_partials(E::Product::zero(), tile_accumulators)
+        };
+        // SAFETY: both branches visit every pair covering `0..next_live` once
+        // and write both `local_left` and (when in bounds) `local_left + 1`,
+        // initializing every slot in `out`.
+        let out = unsafe { assume_initialized_fold_output(out) };
         (
             out,
-            precomputation.round_poly_from_sums(
-                &sum_partials(E::Product::zero(), tile_accumulators),
-                LinearSum::Taylor,
-            ),
+            precomputation.round_poly_from_sums(&sums, LinearSum::Taylor),
         )
     }
 

@@ -35,6 +35,60 @@ fn cached_fold<const D: usize>(
 }
 
 #[test]
+fn partitioned_fold_matches_scalar_across_narrow_bounds() {
+    fn check<const D: usize>() {
+        use jolt_field::Prime32Offset99;
+
+        for log_basis in 11..=15 {
+            let half_basis = 1i16 << (log_basis - 1);
+            let i16_planes = [[-half_basis; D], [half_basis - 1; D]];
+            let rings = i16_planes.map(|plane| {
+                CyclotomicRing::from_coefficients(plane.map(Prime32Offset99::from_i16))
+            });
+            let levels = compute_num_digits_field_width(32, log_basis);
+            let params = BalancedDecomposePow2Params::new(levels, log_basis);
+
+            // Each product is just above the full-i16 bound, but needs no wide
+            // multiplication for an individual term.
+            let mass = (1u32 << (16 - log_basis)) + 1;
+            let challenge = SparseChallenge {
+                positions: (1..=mass).collect::<Vec<_>>().into(),
+                coeffs: vec![1; mass as usize].into(),
+            };
+            let mut expected = vec![[0; D]; 2 * levels];
+            for (plane, digits) in i16_planes.iter().zip(expected.chunks_exact_mut(levels)) {
+                sparse_mul_acc_i16_scalar(plane, &challenge, &mut digits[0]);
+            }
+            let actual =
+                balanced_ring_decompose_fold_partitioned(&rings, &[challenge], 2, &params).unwrap();
+            assert_eq!(actual, expected, "i16 D={D}, log_basis={log_basis}");
+        }
+
+        let i8_planes = [[i8::MIN; D], [i8::MAX; D]];
+        // At the last coefficient there are no negacyclic sign flips. Four
+        // mass-66 products overflow together; a mass-264 product overflows alone.
+        for (blocks, coeff) in [(4, 2), (1, 8)] {
+            let challenge = SparseChallenge {
+                positions: (1..=33).collect::<Vec<_>>().into(),
+                coeffs: vec![coeff; 33].into(),
+            };
+            let challenges = vec![challenge; blocks];
+            let actual = cached_fold(&i8_planes.repeat(blocks), &challenges, 1, 2, 8).unwrap();
+            let mut expected = [[0; D]; 2];
+            for challenge in &challenges {
+                for (plane, acc) in i8_planes.iter().zip(&mut expected) {
+                    sparse_mul_acc_scalar(plane, challenge, acc);
+                }
+            }
+            assert_eq!(actual, expected, "i8 D={D}, blocks={blocks}");
+        }
+    }
+
+    check::<64>();
+    check::<128>();
+}
+
+#[test]
 fn partitioned_fold_matches_scalar_for_embedded_subring_challenges() {
     use jolt_field::Prime32Offset99;
 

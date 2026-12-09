@@ -87,9 +87,9 @@
 use akita_algebra::poly::trim_trailing_zeros;
 use akita_algebra::split_eq::{GruenSplitEq, PreparedLinearQRecovery};
 use akita_error::AkitaError;
-use akita_sumcheck::{
-    fold_evals_in_place, reduce_signed_accum, CompactPairFoldLut, SumcheckInstanceProver,
-};
+#[cfg(test)]
+use akita_sumcheck::SumcheckInstanceProver;
+use akita_sumcheck::{fold_evals_in_place, reduce_signed_accum, CompactPairFoldLut};
 use jolt_field::solinas::parallel::*;
 use jolt_field::{Field, Ring, Zero};
 use jolt_field::{Fold, Unreduced};
@@ -129,7 +129,11 @@ enum Phase<E: Field> {
         witness: Vec<E>,
         lane: LaneProduct<E>,
     },
+    /// Leading lane rounds kept resident on the prefix device until `HOST_LANE_TAIL`.
+    LaneDevice { device: Box<dyn PrefixDevice<E>> },
 }
+
+const HOST_LANE_TAIL: usize = 1 << 16;
 
 enum NormRoundTerms<'a, E: Field> {
     Full([E; 3]),
@@ -363,6 +367,7 @@ struct RelationRoundState<E: Field> {
     prev_norm_claim: E,
     prev_norm_poly: Option<UnivariatePoly<E>>,
     cached_round_message: Option<RoundMessage<E>>,
+    cached_additional_message: Option<RoundMessage<E>>,
 
     rounds_completed: usize,
 }
@@ -378,6 +383,10 @@ mod lifecycle;
 mod norm;
 use norm::{CompactNorm, FieldNorm, ProductNorm};
 mod prefix_cache;
+mod prefix_device;
+pub use prefix_device::{
+    LaneRoundTotals, PrefixDevice, PrefixDeviceFactory, PrefixScanOutput, PrefixSourceSegment,
+};
 mod prepared_linear_lane;
 mod quotient_prefix;
 mod round_flow;
@@ -393,6 +402,7 @@ pub(crate) use evaluation_trace::{
     StructuredLinearSegment, StructuredLinearTerm, StructuredLinearWeights,
 };
 use lane_product::LaneProduct;
+pub(crate) use lifecycle::{AdditionalRelationSpec, RelationRangeImageInput};
 pub(crate) use prepared_linear_lane::PreparedLinearLane;
 use quotient_prefix::{CoefficientRelationMoments, CompactQuotientPrefix};
 pub(crate) use weight_oracle::{DenseRelationWeights, RelationWeightOracle};
@@ -411,7 +421,8 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
                 relation: CoefficientRelation::ReducedDense(_),
                 ..
             }
-            | Phase::Lane { .. } => None,
+            | Phase::Lane { .. }
+            | Phase::LaneDevice { .. } => None,
         }
     }
 }

@@ -115,6 +115,7 @@ fn new_stage2_test_prover(
             1usize << params.coefficient_bits,
         ),
         None,
+        None,
     )
     .unwrap()
 }
@@ -174,6 +175,7 @@ pub(super) fn new_stage2_test_prover_with_linear_terms(
         params.coefficient_bits,
         direct.relation + direct.evaluation_trace,
         linear_terms,
+        None,
         None,
     )
     .unwrap()

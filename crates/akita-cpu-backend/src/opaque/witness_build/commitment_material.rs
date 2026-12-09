@@ -227,4 +227,8 @@ impl<F: Field> OpaqueInnerRelationState<F> {
     pub(crate) fn rows(&self) -> &[RingVec<F>] {
         self.material.rows()
     }
+
+    pub(crate) fn into_rows(self) -> Vec<RingVec<F>> {
+        self.material.into_rows()
+    }
 }

@@ -71,7 +71,7 @@ pub(super) fn plan_fused_quotients<
 ) -> Result<FusedQuotientPlan, AkitaError> {
     let t_len = if n_b != 0 { t_hat.len() } else { 0 };
     let z_len = if n_a != 0 { z_folded_rings.len() } else { 0 };
-    if !digit_rows_within_digit_bound::<D>(t_hat, t_len, t_digit_abs_bound) {
+    if !digit_rows_within_digit_bound_parallel::<D>(t_hat, t_len, t_digit_abs_bound) {
         return Err(AkitaError::InvalidInput(
             "fused quotient t_hat contains digits outside its log_basis range".to_string(),
         ));

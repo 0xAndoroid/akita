@@ -1,7 +1,7 @@
 use super::{
     AcceptedFoldHandle, FoldProbeOutcome, PreparedGroupOpening, PreparedRelationHandle,
     RecursiveWitnessBuildStart, RecursiveWitnessFoldInput, RecursiveWitnessHandle,
-    WitnessCommitmentOutput,
+    RelationWeightRequest, Stage2OpeningDescription, WitnessCommitmentOutput,
 };
 use akita_error::AkitaError;
 use jolt_field::{CanonicalEncoding, Field};
@@ -21,14 +21,15 @@ where
     type CommitmentHandle: super::CommitmentHandleMetadata + Clone + Send + Sync + 'static;
     type EorPreparationHandle: Send;
     type EorSessionHandle: Send;
-    type PreparedOpeningHandle: Send + 'static;
+    type PreparedOpeningHandle: Send + Sync + 'static;
     type CommitmentMaterialHandle: crate::backend::CommitmentRelationMaterial<F> + Send + 'static;
-    type AcceptedFoldHandle: AcceptedFoldHandle;
+    type AcceptedFoldHandle: AcceptedFoldHandle + Send;
     type AcceptedTerminalFoldHandle: Send + 'static;
     type WitnessBuildHandle: Send + 'static;
     type WitnessHandle: RecursiveWitnessHandle;
     type RelationHandle: Send + 'static;
     type Stage1SessionHandle: Send + 'static;
+    type Stage2PreparationHandle: Send + 'static;
     type Stage2SessionHandle: Send + 'static;
 }
 
@@ -175,10 +176,20 @@ where
     F: Field + CanonicalEncoding,
     E: Field,
 {
+    /// Prepares the Stage 2 session state that the relation and its opening
+    /// description fix, while `stage1` proves Stage 1, and returns both.
+    fn prepare_stage2<R: Send>(
+        &self,
+        relation: &RelationWeightRequest<'_, F, E>,
+        linear_terms: &Stage2OpeningDescription<'_, E>,
+        stage1: impl FnOnce() -> R + Send,
+    ) -> (Result<Self::Stage2PreparationHandle, AkitaError>, R);
+
     fn begin_stage2(
         &self,
         relation_handle: Self::RelationHandle,
         plan: crate::backend::ValidatedRelationSessionPlan<'_, F, E>,
+        preparation: Self::Stage2PreparationHandle,
     ) -> Result<Self::Stage2SessionHandle, AkitaError>;
 
     fn stage2_input_claim(

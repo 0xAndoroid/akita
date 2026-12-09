@@ -48,9 +48,8 @@ impl HistogramTaskPlan {
     }
 }
 
-/// Choose enough histogram tasks for load balance without letting the number
-/// of Rayon workers multiply the aggregate class-table allocation past the
-/// fixed byte budget.
+/// Choose at most one class table per Rayon worker without letting the
+/// aggregate class-table allocation exceed the fixed byte budget.
 fn histogram_task_plan<E>(tiles: usize, num_classes: usize, workers: usize) -> HistogramTaskPlan {
     let table_bytes = num_classes * 2 * size_of::<E>();
     let max_tables = (HISTOGRAM_BUFFER_BUDGET_BYTES / table_bytes).max(1);
@@ -133,25 +132,33 @@ impl<'a> OctetClassReader<'a> {
 
     /// Classes of `octets`; octets past the table have class zero.
     fn classes(&self, octets: Range<usize>) -> Vec<u16> {
+        let mut classes = Vec::with_capacity(octets.len());
+        self.classes_into(octets, &mut classes);
+        classes
+    }
+
+    /// Decode classes of `octets` into a reusable buffer.
+    fn classes_into(&self, octets: Range<usize>, classes: &mut Vec<u16>) {
+        classes.clear();
         match self.width {
-            DigitWidth::W1 => self.classes_of_width::<1>(octets),
-            DigitWidth::W2 => self.classes_of_width::<2>(octets),
-            DigitWidth::W3 => self.classes_of_width::<3>(octets),
-            DigitWidth::W4 => self.classes_of_width::<4>(octets),
-            DigitWidth::W5 => self.classes_of_width::<5>(octets),
-            DigitWidth::W6 => self.classes_of_width::<6>(octets),
-            DigitWidth::W7 => self.classes_of_width::<7>(octets),
-            DigitWidth::W8 => self.classes_of_width::<8>(octets),
+            DigitWidth::W1 => self.classes_of_width_into::<1>(octets, classes),
+            DigitWidth::W2 => self.classes_of_width_into::<2>(octets, classes),
+            DigitWidth::W3 => self.classes_of_width_into::<3>(octets, classes),
+            DigitWidth::W4 => self.classes_of_width_into::<4>(octets, classes),
+            DigitWidth::W5 => self.classes_of_width_into::<5>(octets, classes),
+            DigitWidth::W6 => self.classes_of_width_into::<6>(octets, classes),
+            DigitWidth::W7 => self.classes_of_width_into::<7>(octets, classes),
+            DigitWidth::W8 => self.classes_of_width_into::<8>(octets, classes),
         }
     }
 
-    fn classes_of_width<const W: usize>(&self, octets: Range<usize>) -> Vec<u16> {
+    fn classes_of_width_into<const W: usize>(&self, octets: Range<usize>, classes: &mut Vec<u16>) {
         let whole = (self.encoded.len() / W).min(octets.end);
-        let mut classes = Vec::with_capacity(octets.len());
+        classes.reserve(octets.len());
         classes.extend(
             self.encoded[W * octets.start.min(whole)..W * whole]
                 .chunks_exact(W)
-                .map(|bytes| self.word_class::<W>(little_endian_word(bytes))),
+                .map(|bytes| self.word_class::<W>(little_endian_word_exact::<W>(bytes))),
         );
         // The encoding stops at the last live digit, so the final octet may be
         // partial and later octets have no bytes at all.
@@ -159,7 +166,6 @@ impl<'a> OctetClassReader<'a> {
             let bytes = self.encoded.get(W * octet..).unwrap_or(&[]);
             self.word_class::<W>(little_endian_word(&bytes[..bytes.len().min(W)]))
         }));
-        classes
     }
 
     #[inline(always)]
@@ -189,6 +195,21 @@ fn packed_digit_classes(word: u64, bit_width: usize, class_bits: usize, count: u
 }
 
 #[inline(always)]
+fn little_endian_word_exact<const W: usize>(bytes: &[u8]) -> u64 {
+    debug_assert_eq!(bytes.len(), W);
+    match W {
+        1 => u64::from(bytes[0]),
+        2 => u64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+        3 => u64::from(bytes[0]) | (u64::from(bytes[1]) << 8) | (u64::from(bytes[2]) << 16),
+        4 => u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+        8 => u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
+        _ => little_endian_word(bytes),
+    }
+}
+
+#[inline(always)]
 fn little_endian_word(bytes: &[u8]) -> u64 {
     bytes
         .iter()
@@ -200,14 +221,25 @@ fn little_endian_word(bytes: &[u8]) -> u64 {
 /// of every live octet pair `p` into the classes of its even (`[0]`) and odd
 /// (`[1]`) octets.
 ///
-/// A class table is megabytes wide, so each of a few tasks fills one table
-/// over a contiguous run of tiles, and the tables are then summed per class.
+/// A class table is megabytes wide, so at most one table per worker fills over
+/// a contiguous run of tiles, and the tables are then summed per class.
+#[cfg(test)]
 fn octet_pair_class_weights<E: Field>(
     reader: &OctetClassReader<'_>,
     live_pairs: usize,
     e_first: &[E],
     e_second: &[E],
 ) -> Vec<[E; 2]> {
+    octet_pair_and_blended_class_weights(reader, live_pairs, e_first, e_second, E::zero()).0
+}
+
+fn octet_pair_and_blended_class_weights<E: Field>(
+    reader: &OctetClassReader<'_>,
+    live_pairs: usize,
+    e_first: &[E],
+    e_second: &[E],
+    tau3: E,
+) -> (Vec<[E; 2]>, Vec<E>) {
     let num_classes = 1usize << (8 * reader.class_bits);
     let first_mask = e_first.len() - 1;
     let first_bits = e_first.len().trailing_zeros();
@@ -216,12 +248,13 @@ fn octet_pair_class_weights<E: Field>(
     let mut tables: Vec<Vec<[E; 2]>> = cfg_into_iter!(0..task_plan.task_count)
         .map(|task| {
             let mut weights = vec![[E::zero(); 2]; num_classes];
+            let mut classes = Vec::with_capacity(2 * HISTOGRAM_TILE_PAIRS);
             for tile in task_plan.tile_range(task, tiles) {
                 let start = tile * HISTOGRAM_TILE_PAIRS;
                 let end = (start + HISTOGRAM_TILE_PAIRS).min(live_pairs);
-                let classes = reader.classes(2 * start..2 * end);
-                for (pair, classes) in (start..end).zip(classes.chunks_exact(2)) {
-                    let (even, odd) = (usize::from(classes[0]), usize::from(classes[1]));
+                reader.classes_into(2 * start..2 * end, &mut classes);
+                for (pair, pair_classes) in (start..end).zip(classes.chunks_exact(2)) {
+                    let (even, odd) = (usize::from(pair_classes[0]), usize::from(pair_classes[1]));
                     if even | odd == 0 {
                         continue;
                     }
@@ -238,11 +271,16 @@ fn octet_pair_class_weights<E: Field>(
         })
         .collect();
     let Some((totals, rest)) = tables.split_first_mut() else {
-        return vec![[E::zero(); 2]; num_classes];
+        return (
+            vec![[E::zero(); 2]; num_classes],
+            vec![E::zero(); num_classes],
+        );
     };
+    let mut blended = vec![E::zero(); num_classes];
     cfg_chunks_mut!(totals, HISTOGRAM_MERGE_CLASSES)
+        .zip(cfg_chunks_mut!(blended, HISTOGRAM_MERGE_CLASSES))
         .enumerate()
-        .for_each(|(chunk, totals)| {
+        .for_each(|(chunk, (totals, blended_chunk))| {
             let first = chunk * HISTOGRAM_MERGE_CLASSES;
             for table in rest.iter() {
                 for (total, weight) in totals.iter_mut().zip(&table[first..]) {
@@ -250,13 +288,16 @@ fn octet_pair_class_weights<E: Field>(
                     total[1] += weight[1];
                 }
             }
+            for (dst, &[even, odd]) in blended_chunk.iter_mut().zip(totals.iter()) {
+                *dst = even + tau3 * (odd - even);
+            }
         });
-    tables.swap_remove(0)
+    (tables.swap_remove(0), blended)
 }
 
-/// Class-table tasks per worker: enough for load balance across uneven cores,
-/// few enough that zeroing and merging the tables stays small beside the scan.
-const HISTOGRAM_TASKS_PER_THREAD: usize = 2;
+/// One class table per worker keeps zeroing and merging proportional to the
+/// active thread count and avoids a partial second wave of tasks.
+const HISTOGRAM_TASKS_PER_THREAD: usize = 1;
 
 /// Quad-class weights for rounds 0 and 1.
 ///
@@ -264,20 +305,19 @@ const HISTOGRAM_TASKS_PER_THREAD: usize = 2;
 /// `(1 - tau2)` and `tau2` times the octet's.
 fn quad_class_weights<E: Field>(octet_class_weights: &[E], class_bits: usize, tau2: E) -> Vec<E> {
     let num_quad_classes = 1usize << (4 * class_bits);
-    let mut low = vec![E::zero(); num_quad_classes];
-    let mut high = vec![E::zero(); num_quad_classes];
-    for (high_weight, row) in high
-        .iter_mut()
-        .zip(octet_class_weights.chunks_exact(num_quad_classes))
-    {
-        for (low_weight, &weight) in low.iter_mut().zip(row) {
-            *low_weight += weight;
-            *high_weight += weight;
-        }
-    }
-    low.into_iter()
-        .zip(high)
-        .map(|(low, high)| low + tau2 * (high - low))
+    cfg_into_iter!(0..num_quad_classes)
+        .map(|quad| {
+            let row_start = quad * num_quad_classes;
+            let mut high = E::zero();
+            for &weight in &octet_class_weights[row_start..row_start + num_quad_classes] {
+                high += weight;
+            }
+            let mut low = E::zero();
+            for high_quad in 0..num_quad_classes {
+                low += octet_class_weights[high_quad * num_quad_classes + quad];
+            }
+            low + tau2 * (high - low)
+        })
         .collect()
 }
 
@@ -351,24 +391,50 @@ impl<E: Field + Ring + Unreduced> OctetPrefix<E> {
         split_eq: &GruenSplitEq<E>,
         basis: usize,
         poly: RangePoly,
+        device_factory: Option<RangeDeviceFactory<E>>,
     ) -> Result<Self, AkitaError> {
         let width = DigitWidth::new(digits.bit_width())?;
         let class_bits = class_bits(basis);
         let (e_first, e_second) = split_eq.remaining_eq_tables_after(3).ok_or_else(|| {
             AkitaError::Internal("octet prefix has fewer than four rounds".into())
         })?;
-        let octet_pair_class_weights = octet_pair_class_weights(
-            &OctetClassReader::new(&digits, class_bits, width),
-            digits.len().div_ceil(16),
-            e_first,
-            e_second,
-        );
-        let tau3 = tau[3];
-        let octet_class_weights: Vec<E> = octet_pair_class_weights
-            .iter()
-            .map(|&[even, odd]| even + tau3 * (odd - even))
-            .collect();
-        let quad_class_weights = quad_class_weights(&octet_class_weights, class_bits, tau[2]);
+        let mut device = match device_factory {
+            Some(factory) if basis == 8 && digits.bit_width() == 3 => {
+                factory(digits.device_backing(), digits.len())?
+            }
+            _ => None,
+        };
+        let num_quad_classes = 1usize << (4 * class_bits);
+        let resident_quads = if let Some(active) = device.as_mut() {
+            active.init_resident_prefix(e_first, e_second, tau[3], tau[2])?
+        } else {
+            None
+        };
+        let (weights, quad_class_weights) = if let Some(quad_weights) = resident_quads {
+            if quad_weights.len() != num_quad_classes {
+                return Err(AkitaError::Internal(
+                    "range device resident prefix quad histogram length mismatch".into(),
+                ));
+            }
+            (PrefixWeights::Resident, quad_weights)
+        } else {
+            let (octet_pair_class_weights, octet_class_weights) =
+                octet_pair_and_blended_class_weights(
+                    &OctetClassReader::new(&digits, class_bits, width),
+                    digits.len().div_ceil(16),
+                    e_first,
+                    e_second,
+                    tau[3],
+                );
+            let quad_weights = quad_class_weights(&octet_class_weights, class_bits, tau[2]);
+            (
+                PrefixWeights::Host {
+                    octet_class_weights,
+                    octet_pair_class_weights,
+                },
+                quad_weights,
+            )
+        };
         let cache =
             build_stage1_prefix_cache(&quad_class_weights, tau, RangePrefixBasis::new(poly)?)
                 .ok_or_else(|| {
@@ -379,13 +445,8 @@ impl<E: Field + Ring + Unreduced> OctetPrefix<E> {
         Ok(Self {
             digits,
             width,
-            state: DirectRangePrefixState::Round0 {
-                cache,
-                weights: PrefixWeights {
-                    octet_class_weights,
-                    octet_pair_class_weights,
-                },
-            },
+            device,
+            state: DirectRangePrefixState::Round0 { cache, weights },
         })
     }
 }
@@ -393,10 +454,10 @@ impl<E: Field + Ring + Unreduced> OctetPrefix<E> {
 impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
     pub(super) fn compute_octet_prefix_round(
         &self,
-        prefix: &OctetPrefix<E>,
-    ) -> OmittedConstantPoly<E> {
+        prefix: &mut OctetPrefix<E>,
+    ) -> Result<OmittedConstantPoly<E>, AkitaError> {
         let source = &prefix.digits;
-        match &prefix.state {
+        let polynomial = match &mut prefix.state {
             DirectRangePrefixState::Round0 { cache, .. } => cache.reconstruct_round0_eq_poly(),
             DirectRangePrefixState::Round1 {
                 cache,
@@ -406,33 +467,104 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
             DirectRangePrefixState::Round2 {
                 quad_values,
                 weights,
-            } => self.compute_octet_class_round(quad_values, &weights.octet_class_weights),
+            } => match weights {
+                PrefixWeights::Host {
+                    octet_class_weights,
+                    ..
+                } => self.compute_octet_class_round(quad_values, octet_class_weights),
+                PrefixWeights::Resident => {
+                    let active = prefix.device.as_mut().ok_or_else(|| {
+                        AkitaError::Internal("resident prefix missing range device".into())
+                    })?;
+                    if let Some(sums) = active.round2_from_quads(quad_values)? {
+                        return Ok(self
+                            .range_poly
+                            .round_poly_from_reduced(sums, LinearSum::Taylor));
+                    }
+                    let (octet_class_weights, octet_pair_class_weights) =
+                        active.export_resident_prefix_weights()?.ok_or_else(|| {
+                            AkitaError::Internal(
+                                "resident prefix device declined without exportable weights".into(),
+                            )
+                        })?;
+                    let poly = self.compute_octet_class_round(quad_values, &octet_class_weights);
+                    *weights = PrefixWeights::Host {
+                        octet_class_weights,
+                        octet_pair_class_weights,
+                    };
+                    poly
+                }
+            },
+            DirectRangePrefixState::Round3Resident {
+                quad_values,
+                r2,
+                device,
+            } => {
+                let (first, second) = self.split_eq.remaining_eq_tables();
+                if let Some(sums) = device.round3_from_quads(quad_values, *r2, first, second)? {
+                    return Ok(self
+                        .range_poly
+                        .round_poly_from_reduced(sums, LinearSum::RangeDifference));
+                }
+                let (_, pair_weights) =
+                    device.export_resident_prefix_weights()?.ok_or_else(|| {
+                        AkitaError::Internal(
+                            "resident prefix device declined round 3 without exportable weights"
+                                .into(),
+                        )
+                    })?;
+                let terms_vec = octet_class_terms(&self.range_poly, quad_values, *r2);
+                self.compute_octet_round3_cpu(source, prefix.width, &terms_vec, &pair_weights)
+            }
             DirectRangePrefixState::Round3 {
                 octet_terms,
                 octet_pair_class_weights,
-            } => {
-                let terms = octet_terms.as_slice();
-                let class_bits = class_bits(self.basis);
-                let precomputation = &self.range_poly;
-                let reader = OctetClassReader::new(source, class_bits, prefix.width);
-                let mut sums = self.compute_round_live_prefix(source.len().div_ceil(16), |pairs| {
+            } => self.compute_octet_round3_cpu(
+                source,
+                prefix.width,
+                octet_terms,
+                octet_pair_class_weights,
+            ),
+        };
+        Ok(polynomial)
+    }
+
+    fn compute_octet_round3_cpu(
+        &self,
+        source: &PackedSignedDigits,
+        width: DigitWidth,
+        terms: &[OctetClassTerms<E>],
+        octet_pair_class_weights: &[[E; 2]],
+    ) -> OmittedConstantPoly<E> {
+        let class_bits = class_bits(self.basis);
+        let precomputation = &self.range_poly;
+        let reader = OctetClassReader::new(source, class_bits, width);
+        let (mut sums, linear_diff) = cfg_join!(
+            || {
+                self.compute_round_live_prefix(source.len().div_ceil(16), |pairs| {
                     let start = pairs.start;
                     let classes = reader.classes(2 * start..2 * pairs.end);
                     move |pair, weight, sums| {
                         let local = 2 * (pair - start);
+                        let left_class = classes[local];
+                        let right_class = classes[local + 1];
+                        if left_class == right_class {
+                            return;
+                        }
                         precomputation.accumulate_octet_pair_terms(
                             sums,
-                            &terms[usize::from(classes[local])],
-                            &terms[usize::from(classes[local + 1])],
+                            &terms[usize::from(left_class)],
+                            &terms[usize::from(right_class)],
                             weight,
                         );
                     }
-                });
-                sums[0] = octet_range_difference(terms, octet_pair_class_weights, &self.range_poly);
-                self.range_poly
-                    .round_poly_from_sums(&sums, LinearSum::RangeDifference)
-            }
-        }
+                })
+            },
+            || octet_range_difference(terms, octet_pair_class_weights, precomputation)
+        );
+        sums[0] = linear_diff;
+        self.range_poly
+            .round_poly_from_sums(&sums, LinearSum::RangeDifference)
     }
 
     /// Round 2: every octet is one pair, so sum each octet class's pair
@@ -479,10 +611,11 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
         &mut self,
         prefix: OctetPrefix<E>,
         r: E,
-    ) -> LowBasisRangeImageStorage<E> {
+    ) -> Result<LowBasisRangeImageStorage<E>, AkitaError> {
         let OctetPrefix {
             digits: source,
             width,
+            mut device,
             state,
         } = prefix;
         self.split_eq.bind(r);
@@ -504,42 +637,111 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
             DirectRangePrefixState::Round2 {
                 quad_values,
                 weights,
-            } => DirectRangePrefixState::Round3 {
-                octet_terms: octet_class_terms(&self.range_poly, &quad_values, r),
-                octet_pair_class_weights: weights.octet_pair_class_weights,
-            },
-            DirectRangePrefixState::Round3 { octet_terms, .. } => {
-                let terms = octet_terms.as_slice();
-                let next_live = source.len().div_ceil(8).div_ceil(2);
-                let reader = OctetClassReader::new(&source, class_bits, width);
-                let folds_for_tile = |entries: Range<usize>| {
-                    let start = entries.start;
-                    let classes = reader.classes(2 * start..2 * entries.end);
-                    move |entry: usize| {
-                        let local = 2 * (entry - start);
-                        let left = terms[usize::from(classes[local])].value;
-                        left + r * (terms[usize::from(classes[local + 1])].value - left)
+            } => match weights {
+                PrefixWeights::Resident => {
+                    let active = device.take().ok_or_else(|| {
+                        AkitaError::Internal(
+                            "resident prefix missing range device at round 2".into(),
+                        )
+                    })?;
+                    DirectRangePrefixState::Round3Resident {
+                        quad_values,
+                        r2: r,
+                        device: active,
                     }
-                };
-                let (range_image, next_round_poly) = if self.rounds_completed + 1 < self.num_vars {
-                    let (range_image, poly) =
-                        self.fuse_live_prefix_and_compute_round(next_live, folds_for_tile);
-                    (range_image, Some(poly))
-                } else {
-                    (
-                        (0..next_live).map(folds_for_tile(0..next_live)).collect(),
-                        None,
-                    )
-                };
-                self.cached_round_poly = next_round_poly;
-                return LowBasisRangeImageStorage::Materialized(range_image);
+                }
+                PrefixWeights::Host {
+                    octet_pair_class_weights,
+                    ..
+                } => DirectRangePrefixState::Round3 {
+                    octet_terms: octet_class_terms(&self.range_poly, &quad_values, r),
+                    octet_pair_class_weights,
+                },
+            },
+            DirectRangePrefixState::Round3Resident {
+                quad_values,
+                r2,
+                mut device,
+            } => {
+                let (first, second) = self.split_eq.remaining_eq_tables();
+                if let Some(sums) = device.materialize_resident(r, first, second)? {
+                    self.cached_round_poly = Some(
+                        self.range_poly
+                            .round_poly_from_reduced(sums, LinearSum::Taylor),
+                    );
+                    return Ok(LowBasisRangeImageStorage::Device(device));
+                }
+                drop(device);
+                let quad_mask = quad_values.len() - 1;
+                let quad_bits = quad_values.len().trailing_zeros();
+                let values: Vec<E> = cfg_into_iter!(0..quad_values.len() * quad_values.len())
+                    .map(|octet| {
+                        let left = quad_values[octet & quad_mask];
+                        left + r2 * (quad_values[octet >> quad_bits] - left)
+                    })
+                    .collect();
+                return Ok(
+                    self.materialize_octet_values_cpu(&source, class_bits, width, &values, r)
+                );
+            }
+            DirectRangePrefixState::Round3 { octet_terms, .. } => {
+                let values: Vec<E> = cfg_iter!(octet_terms).map(|term| term.value).collect();
+                drop(octet_terms);
+                return Ok(
+                    self.materialize_octet_values_cpu(&source, class_bits, width, &values, r)
+                );
             }
         };
-        LowBasisRangeImageStorage::OctetPrefix(OctetPrefix {
+        Ok(LowBasisRangeImageStorage::OctetPrefix(OctetPrefix {
             digits: source,
             width,
+            device,
             state,
-        })
+        }))
+    }
+
+    fn materialize_octet_values_cpu(
+        &mut self,
+        source: &PackedSignedDigits,
+        class_bits: usize,
+        width: DigitWidth,
+        values: &[E],
+        r: E,
+    ) -> LowBasisRangeImageStorage<E> {
+        debug_assert!(values.first().is_none_or(Zero::is_zero));
+        let next_live = source.len().div_ceil(8).div_ceil(2);
+        let reader = OctetClassReader::new(source, class_bits, width);
+        let folds_for_tile = |entries: Range<usize>| {
+            let start = entries.start;
+            let classes = reader.classes(2 * start..2 * entries.end);
+            move |entry: usize| {
+                let local = 2 * (entry - start);
+                let left_class = classes[local];
+                let right_class = classes[local + 1];
+                if left_class == right_class {
+                    if left_class == 0 {
+                        E::zero()
+                    } else {
+                        values[usize::from(left_class)]
+                    }
+                } else {
+                    let left = values[usize::from(left_class)];
+                    left + r * (values[usize::from(right_class)] - left)
+                }
+            }
+        };
+        let (range_image, next_round_poly) = if self.rounds_completed + 1 < self.num_vars {
+            let (range_image, poly) =
+                self.fuse_live_prefix_and_compute_round(next_live, folds_for_tile);
+            (range_image, Some(poly))
+        } else {
+            (
+                (0..next_live).map(folds_for_tile(0..next_live)).collect(),
+                None,
+            )
+        };
+        self.cached_round_poly = next_round_poly;
+        LowBasisRangeImageStorage::Materialized(range_image)
     }
 }
 
@@ -555,7 +757,11 @@ mod histogram_tests {
         assert!(matches!(
             OctetPrefix::new(
                 PackedSignedDigits::from_i8_digits_auto(vec![1; 8]),
-                &tau, &split_eq, 4, RangePoly::Quadratic,
+                &tau,
+                &split_eq,
+                4,
+                RangePoly::Quadratic,
+                None,
             ), Err(AkitaError::Internal(message))
                 if message == "octet prefix has fewer than four rounds"
         ));
@@ -578,9 +784,9 @@ mod histogram_tests {
         let table_bytes = num_classes * 2 * size_of::<Prime128Offset275>();
         let max_tables = (HISTOGRAM_BUFFER_BUDGET_BYTES / table_bytes).max(1);
         let workers_and_expected = [
-            (1, 2.min(max_tables)),
-            (16, 32.min(max_tables)),
-            (64, 128.min(max_tables)),
+            (1, 1.min(max_tables)),
+            (16, 16.min(max_tables)),
+            (64, 64.min(max_tables)),
         ];
 
         for (workers, expected_tasks) in workers_and_expected {
@@ -589,9 +795,9 @@ mod histogram_tests {
             assert!(plan.task_count * table_bytes <= HISTOGRAM_BUFFER_BUDGET_BYTES);
         }
 
-        let plan_16 = histogram_task_plan::<Prime128Offset275>(tiles, num_classes, 16);
+        let plan_32 = histogram_task_plan::<Prime128Offset275>(tiles, num_classes, 32);
         let plan_64 = histogram_task_plan::<Prime128Offset275>(tiles, num_classes, 64);
-        assert_eq!(plan_16.task_count, plan_64.task_count);
+        assert_eq!(plan_32.task_count, plan_64.task_count);
     }
 
     fn assert_pair_class_weights_match_reference(digit_pattern: impl Fn(usize) -> i8) {
@@ -632,15 +838,240 @@ mod histogram_tests {
     }
 
     #[test]
-    fn octet_pair_class_weights_match_low_diversity_reference() {
+    fn octet_pair_class_weights_match_reference() {
         assert_pair_class_weights_match_reference(|_| 1);
+        assert_pair_class_weights_match_reference(|digit| (((digit / 8) >> (digit % 8)) & 1) as i8);
     }
 
     #[test]
-    fn octet_pair_class_weights_match_high_diversity_reference() {
-        assert_pair_class_weights_match_reference(|digit| {
-            let octet = digit / 8;
-            ((octet >> (digit % 8)) & 1) as i8
-        });
+    fn resident_prefix_refusal_routes_match_cpu() {
+        use crate::opaque::sumcheck::digit_range::device::ResidentPrefixWeights;
+        use crate::sources::packed_digits::PackedDigitsBacking;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        type F = Prime128Offset275;
+        const REFUSE_ROUND2: usize = 1;
+        const REFUSE_ROUND3: usize = 2;
+        const SERVE_ROUND3_REFUSE_MATERIALIZE: usize = 3;
+        const R2: usize = 0;
+        const R3: usize = 1;
+        const EXP: usize = 2;
+        const R3_ASK: usize = 3;
+        const MAT_ASK: usize = 4;
+
+        static LOCK: Mutex<()> = Mutex::new(());
+        static COUNTERS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+
+        struct FakeResident<const MODE: usize> {
+            packed: PackedSignedDigits,
+            class: Vec<F>,
+            pair: Vec<[F; 2]>,
+        }
+
+        fn flush_sums(
+            sums: &mut [<F as Unreduced>::Product; MAX_DIRECT_RANGE_COEFFICIENTS],
+            out: &mut [F; 4],
+        ) {
+            for (o, s) in out.iter_mut().zip(sums.iter_mut()) {
+                *o += F::reduce_product(*s);
+                *s = <F as Unreduced>::Product::zero();
+            }
+        }
+
+        impl<const MODE: usize> RangeDevice<F> for FakeResident<MODE> {
+            fn init_resident_prefix(
+                &mut self,
+                e_first: &[F],
+                e_second: &[F],
+                tau3: F,
+                tau2: F,
+            ) -> Result<Option<Vec<F>>, AkitaError> {
+                let reader = OctetClassReader::new(
+                    &self.packed,
+                    2,
+                    DigitWidth::new(self.packed.bit_width())?,
+                );
+                let (pair, class) = octet_pair_and_blended_class_weights(
+                    &reader,
+                    self.packed.len().div_ceil(16),
+                    e_first,
+                    e_second,
+                    tau3,
+                );
+                let quads = quad_class_weights(&class, 2, tau2);
+                (self.class, self.pair) = (class, pair);
+                Ok(Some(quads))
+            }
+
+            fn round2_from_quads(
+                &mut self,
+                quad_values: &[F],
+            ) -> Result<Option<[F; 4]>, AkitaError> {
+                if MODE == REFUSE_ROUND2 {
+                    return Ok(None);
+                }
+                let (mut sums, mut out) = (
+                    [<F as Unreduced>::Product::zero(); MAX_DIRECT_RANGE_COEFFICIENTS],
+                    [F::zero(); 4],
+                );
+                for (class, &weight) in self.class.iter().enumerate() {
+                    let left = quad_values[class & 255];
+                    RangePoly::Quartic.accumulate_entry_terms(
+                        &mut sums,
+                        left,
+                        quad_values[class >> 8] - left,
+                        weight,
+                    );
+                    if class % 1024 == 1023 {
+                        flush_sums(&mut sums, &mut out);
+                    }
+                }
+                COUNTERS[R2].fetch_add(1, Ordering::SeqCst);
+                Ok(Some(out))
+            }
+
+            fn round3_from_quads(
+                &mut self,
+                quad_values: &[F],
+                r2: F,
+                first: &[F],
+                second: &[F],
+            ) -> Result<Option<[F; 4]>, AkitaError> {
+                COUNTERS[R3_ASK].fetch_add(1, Ordering::SeqCst);
+                if MODE != SERVE_ROUND3_REFUSE_MATERIALIZE {
+                    return Ok(None);
+                }
+                let terms = octet_class_terms(&RangePoly::Quartic, quad_values, r2);
+                let reader = OctetClassReader::new(
+                    &self.packed,
+                    2,
+                    DigitWidth::new(self.packed.bit_width())?,
+                );
+                let live_pairs = self.packed.len().div_ceil(16);
+                let classes = reader.classes(0..2 * live_pairs);
+                let (mut sums, mut out) = (
+                    [<F as Unreduced>::Product::zero(); MAX_DIRECT_RANGE_COEFFICIENTS],
+                    [F::zero(); 4],
+                );
+                let (mask, shift) = (first.len() - 1, first.len().trailing_zeros());
+                for pair in 0..live_pairs {
+                    let (lc, rc) = (classes[2 * pair], classes[2 * pair + 1]);
+                    if lc != rc {
+                        RangePoly::Quartic.accumulate_octet_pair_terms(
+                            &mut sums,
+                            &terms[usize::from(lc)],
+                            &terms[usize::from(rc)],
+                            first[pair & mask] * second[pair >> shift],
+                        );
+                    }
+                    if pair % 1024 == 1023 || pair + 1 == live_pairs {
+                        flush_sums(&mut sums, &mut out);
+                    }
+                }
+                out[0] = F::reduce_product(octet_range_difference(
+                    &terms,
+                    &self.pair,
+                    &RangePoly::Quartic,
+                ));
+                COUNTERS[R3].fetch_add(1, Ordering::SeqCst);
+                Ok(Some(out))
+            }
+
+            fn materialize_resident(
+                &mut self,
+                _: F,
+                _: &[F],
+                _: &[F],
+            ) -> Result<Option<[F; 4]>, AkitaError> {
+                COUNTERS[MAT_ASK].fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+            fn export_resident_prefix_weights(
+                &mut self,
+            ) -> Result<Option<ResidentPrefixWeights<F>>, AkitaError> {
+                COUNTERS[EXP].fetch_add(1, Ordering::SeqCst);
+                Ok(Some((self.class.clone(), self.pair.clone())))
+            }
+            fn round(
+                &mut self,
+                _: RangeDeviceRound<'_, F>,
+                _: &[F],
+                _: &[F],
+            ) -> Result<Option<[F; 4]>, AkitaError> {
+                Ok(None)
+            }
+            fn live_entries(&self) -> usize {
+                0
+            }
+            fn into_values(self: Box<Self>) -> Result<Vec<F>, AkitaError> {
+                Err(AkitaError::Internal("no table".into()))
+            }
+        }
+
+        fn factory<const MODE: usize>(
+            backing: PackedDigitsBacking<'_>,
+            live: usize,
+        ) -> Result<Option<Box<dyn RangeDevice<F>>>, AkitaError> {
+            Ok(Some(Box::new(FakeResident::<MODE> {
+                packed: PackedSignedDigits::import_encoded(live, 3, backing.encoded.to_vec())?,
+                class: Vec::new(),
+                pair: Vec::new(),
+            })))
+        }
+
+        let _guard = LOCK.lock().unwrap();
+        let (live, cols, ring) = (5usize, 3usize, 16usize);
+        let digits: Vec<i8> = (0..live << ring)
+            .map(|i| ((i * 11 + (i / 7) * 3 + (i / 4099) * 5) % 8) as i8 - 4)
+            .collect();
+        let tau: Vec<F> = (0..cols + ring)
+            .map(|i| F::from_u64(13 + 7 * i as u64))
+            .collect();
+        let cases: [(RangeDeviceFactory<F>, [usize; 5]); 3] = [
+            (factory::<REFUSE_ROUND2>, [0, 0, 1, 0, 0]),
+            (factory::<REFUSE_ROUND3>, [1, 0, 1, 1, 1]),
+            (factory::<SERVE_ROUND3_REFUSE_MATERIALIZE>, [1, 1, 0, 1, 1]),
+        ];
+        for (device_factory, expected_counts) in cases {
+            for c in &COUNTERS {
+                c.store(0, Ordering::SeqCst);
+            }
+            let new_prover = |factory| {
+                LowBasisRangeCheckProver::new_with_device(
+                    PackedSignedDigits::from_i8_digits_auto(digits.clone()),
+                    &tau,
+                    DigitRangePlan::new(8).unwrap(),
+                    live,
+                    cols,
+                    ring,
+                    factory,
+                )
+                .unwrap()
+            };
+            let (mut cpu, mut cand) = (new_prover(None), new_prover(Some(device_factory)));
+            assert!(matches!(
+                &cand.range_image,
+                LowBasisRangeImageStorage::OctetPrefix(p)
+                    if matches!(&p.state, DirectRangePrefixState::Round0 { weights: PrefixWeights::Resident, .. })
+            ));
+            for round in 0..cols + ring {
+                assert_eq!(
+                    cand.round_polynomial().unwrap(),
+                    cpu.round_polynomial().unwrap()
+                );
+                let r = F::from_u64(19 + 3 * round as u64);
+                cpu.bind_challenge(r).unwrap();
+                cand.bind_challenge(r).unwrap();
+            }
+            assert_eq!(
+                cand.final_range_image_eval().unwrap(),
+                cpu.final_range_image_eval().unwrap()
+            );
+            assert_eq!(
+                std::array::from_fn(|i| COUNTERS[i].load(Ordering::SeqCst)),
+                expected_counts
+            );
+        }
     }
 }

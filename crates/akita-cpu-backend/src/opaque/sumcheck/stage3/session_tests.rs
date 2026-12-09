@@ -132,7 +132,7 @@ fn stage3_retains_setup_across_cache_eviction() {
     let backend = CpuBackend::<Base, Extension>::new(setup.expanded.clone()).unwrap();
     let scope = proof_scope(&backend);
     let product = SetupProductSumcheck::new(
-        SetupProductSource::Expanded(setup.expanded.clone()),
+        SetupProductSource::Expanded(Arc::new(PinnedSetupMatrix::new(setup.expanded.clone()))),
         2,
         vec![Extension::one(); 2],
         vec![Extension::one(); 2],
@@ -199,4 +199,56 @@ fn stage3_retains_setup_across_cache_eviction() {
     scope.finish().unwrap();
     drop(backend);
     assert!(allocation.upgrade().is_none());
+}
+
+#[test]
+fn setup_product_sumcheck_fused_rounds_and_parallel_scale_match_multilinear_eval() {
+    // 16 rounds total (6 coeff rounds + 10 index rounds) exercises:
+    // - coefficient contraction & folding
+    // - `cfg_join!` overlap of index contraction with in-place weight scaling
+    // - fused double-buffered `fold_and_accumulate_left_round` across all index rounds
+    let coeff_len = 64usize;
+    let rows = 1024usize;
+    let required_rows = 777usize;
+    let mut seed = 0x51a3_f00d_u64;
+    let mut next_f = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        F::from_u64(seed)
+    };
+    let table: Vec<F> = (0..rows * coeff_len).map(|_| next_f()).collect();
+    let mut index_factor: Vec<F> = (0..required_rows).map(|_| next_f()).collect();
+    index_factor.resize(rows, F::zero());
+    let coeff_factor: Vec<F> = (0..coeff_len).map(|_| next_f()).collect();
+
+    let mut sumcheck = SetupProductSumcheck::new(
+        SetupProductSource::Table(table.clone()),
+        required_rows,
+        index_factor.clone(),
+        coeff_factor.clone(),
+    )
+    .unwrap();
+    let mut claim = sumcheck.input_claim();
+    let total_rounds = coeff_len.trailing_zeros() as usize + rows.trailing_zeros() as usize;
+    let challenges: Vec<F> = (0..total_rounds).map(|_| next_f()).collect();
+    for (round, &r) in challenges.iter().enumerate() {
+        let poly = sumcheck.round_polynomial(round, claim).unwrap();
+        assert_eq!(
+            poly.evaluate(F::zero()) + poly.evaluate(F::one()),
+            claim,
+            "sumcheck round {round} sum mismatch"
+        );
+        claim = poly.evaluate(r);
+        sumcheck.bind_challenge(round, r).unwrap();
+    }
+    let final_eval = sumcheck.folded_table_value().unwrap();
+    let expected_eval = akita_algebra::poly::multilinear_eval(&table, &challenges).unwrap();
+    assert_eq!(final_eval, expected_eval);
+    let coeff_bits = coeff_len.trailing_zeros() as usize;
+    let eq_coeff =
+        akita_algebra::poly::multilinear_eval(&coeff_factor, &challenges[..coeff_bits]).unwrap();
+    let eq_idx =
+        akita_algebra::poly::multilinear_eval(&index_factor, &challenges[coeff_bits..]).unwrap();
+    assert_eq!(claim, final_eval * eq_coeff * eq_idx);
 }

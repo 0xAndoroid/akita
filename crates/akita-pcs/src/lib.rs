@@ -54,8 +54,14 @@ pub use akita_error::AkitaError;
 #[doc(hidden)]
 pub use akita_cpu_backend::custom_source;
 pub use akita_cpu_backend::{
-    AkitaProverSetup, CommitOutput, CommitmentHandle, CpuBackend, DensePoly, GroupContext,
-    OneHotPoly, SourceHandle,
+    AkitaProverSetup, CoefficientPackingDevice, CommitOutput, CommitmentHandle, CpuBackend,
+    CyclicMatrixView, CyclicQuotientDevice, DecomposeFoldDevice, DenseDecomposeFoldInput,
+    DensePackingInput, DensePoly, DigitMatVecDevice, DigitMatVecFieldDeviceFactory,
+    DigitMatVecFieldMatrix, GroupContext, MultiSliceCyclicInput, OneHotPoly,
+    PackedDigitsPackingInput, PackedZeroCopyInput, PublicMatrixTransforms, SingleI8NttInput,
+    SourceHandle, Stage3ContractCoeffsInput, Stage3ContractIndicesInput, Stage3SetupDevice,
+    COEFFICIENT_PACKING_DEVICE, CYCLIC_QUOTIENT_DEVICE, DECOMPOSE_FOLD_DEVICE,
+    DIGIT_MAT_VEC_FIELD_DEVICE, STAGE3_SETUP_DEVICE,
 };
 pub use akita_params::{BasisMode, OpeningClaimsLayout, PrecommittedGroupProfiles};
 pub use akita_prover::{

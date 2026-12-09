@@ -15,3 +15,4 @@ pub(crate) mod sparse_ring;
 pub use dense::DensePoly;
 pub(crate) use onehot::commit_onehot_sources;
 pub use onehot::{OneHotIndex, OneHotPoly, OneHotSource};
+pub use poly_helpers::{DecomposeFoldDevice, DenseDecomposeFoldInput, DECOMPOSE_FOLD_DEVICE};

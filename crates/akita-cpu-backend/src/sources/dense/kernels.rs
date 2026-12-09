@@ -3,7 +3,8 @@
 use super::poly::DensePoly;
 use super::views::{DenseBatchView, DenseView};
 use crate::arithmetic::coefficient_packing::{
-    coefficient_packing_partials_from_position_source, FusedPackingWeights,
+    coefficient_packing_partials_from_position_source, DensePackingInput, FusedPackingWeights,
+    COEFFICIENT_PACKING_DEVICE,
 };
 use crate::opaque::DecomposeFoldWitness;
 use crate::opaque::{aggregate_decompose_fold_witnesses, CpuFoldResponses};
@@ -14,7 +15,9 @@ use crate::opaque::{
 };
 use crate::opaque::{OpeningBatchKernel, OpeningFoldKernel, OpeningFoldOutput};
 use crate::sources::block_digits::{RingValueSource, RingValues};
+use crate::{as_fp128_slice, cast_fp128_vec};
 use akita_error::{checked, AkitaError};
+use akita_types::{FpExtEncoding, SubringCoefficientPackingTables};
 use jolt_field::{CanonicalEncoding, ExtField, Field, MulBaseUnreduced};
 
 impl<F, E, const D: usize> OpeningFoldKernel<DenseView<'_, F, D>, F, D> for CpuBackend<F, E>
@@ -174,19 +177,85 @@ where
     }
 }
 
+fn try_device_dense_partials<F, E, const D: usize>(
+    poly: &DensePoly<F>,
+    tables: &SubringCoefficientPackingTables<E>,
+) -> Option<Result<SubringCoefficientPackingPartials<F>, AkitaError>>
+where
+    F: Field + CanonicalEncoding + 'static,
+    E: ExtField<F> + FpExtEncoding<F> + 'static,
+{
+    if E::DEGREE != 1 {
+        return None;
+    }
+    let device = COEFFICIENT_PACKING_DEVICE.get()?;
+    let coeffs = as_fp128_slice(poly.field_coeffs())?;
+    let position_weights = as_fp128_slice(tables.position_weights())?;
+    let packing_weights = as_fp128_slice(tables.packing_weights())?;
+    let plan = SubringCoefficientPackingPlan { tables };
+    if let Err(err) = plan.validate::<D>(RootPolyMeta::<F>::num_vars(poly)) {
+        return Some(Err(err));
+    }
+    let point = tables.point();
+    let geometry = point.geometry();
+    if E::DEGREE != geometry.extension_degree() {
+        return Some(Err(AkitaError::InvalidSetup(
+            "coefficient-packing field extension degree mismatch".into(),
+        )));
+    }
+    let logical_rings = poly.num_ring_elems_at(D);
+    if logical_rings != point.num_live_positions() {
+        return Some(Err(AkitaError::InvalidSize {
+            expected: point.num_live_positions(),
+            actual: logical_rings,
+        }));
+    }
+    let live_coeff_len = poly.nonzero_coeff_len();
+    if live_coeff_len.div_ceil(D) > point.num_live_positions() || live_coeff_len > coeffs.len() {
+        return None;
+    }
+    let input = DensePackingInput {
+        coeffs,
+        device_cache: Some(poly.device_cache()),
+        live_coeff_len,
+        num_live_positions: point.num_live_positions(),
+        ring_d: D,
+        subring_dimension: geometry.challenge_subring_dimension(),
+        positions_per_block: point.num_positions_per_block(),
+        num_live_blocks: point.num_live_blocks(),
+        position_weights,
+        packing_weights,
+    };
+    // SAFETY: `DensePoly` is immutable after construction and declares `device_cache`
+    // before `coeffs`, so `device_cache` is dropped strictly before `coeffs` is freed.
+    let result = unsafe { device.dense_fp128_partials(&input) }?;
+    Some(result.and_then(|coords| {
+        SubringCoefficientPackingPartials::new(
+            geometry,
+            point.num_live_blocks(),
+            cast_fp128_vec::<F>(coords),
+        )
+    }))
+}
+
 pub(crate) fn dense_coefficient_packing_partials<F, E, const D: usize>(
     source: DenseBatchView<'_, F, D>,
     fused_weights: &FusedPackingWeights<'_, E>,
 ) -> Result<Vec<SubringCoefficientPackingPartials<F>>, AkitaError>
 where
-    F: Field + CanonicalEncoding,
-    E: ExtField<F> + akita_types::FpExtEncoding<F> + MulBaseUnreduced<F>,
+    F: Field + CanonicalEncoding + 'static,
+    E: ExtField<F> + FpExtEncoding<F> + MulBaseUnreduced<F> + 'static,
 {
     let point = fused_weights.tables().point();
     source
         .polys
         .iter()
         .map(|poly| {
+            if let Some(device_res) =
+                try_device_dense_partials::<F, E, D>(poly, fused_weights.tables())
+            {
+                return device_res;
+            }
             let rings = poly.nonzero_ring_coeffs::<D>()?;
             // Stored zeros may be omitted, but the authenticated domain is full.
             let logical_rings = poly.num_ring_elems_at(D);
@@ -233,6 +302,7 @@ where
             live_coeff_len.div_ceil(D),
             |position| source.values(position),
             |_, coefficient, values| values.coeff(coefficient),
+            |_, coefficient, values| values.small_coeff(coefficient),
         )
     } else {
         coefficient_packing_partials_from_position_source::<F, E, _, D>(
@@ -248,6 +318,13 @@ where
                     F::zero()
                 }
             },
+            |position, coefficient, values| {
+                if position * D + coefficient < live_coeff_len {
+                    values.small_coeff(coefficient)
+                } else {
+                    values.small_coeff(coefficient).map(|_| 0)
+                }
+            },
         )
     }
 }
@@ -255,8 +332,8 @@ where
 impl<F, E, const D: usize> SubringCoefficientPackingBatchKernel<DenseBatchView<'_, F, D>, F, E, D>
     for CpuBackend<F, E>
 where
-    F: Field + CanonicalEncoding,
-    E: ExtField<F> + akita_types::FpExtEncoding<F> + MulBaseUnreduced<F>,
+    F: Field + CanonicalEncoding + 'static,
+    E: ExtField<F> + FpExtEncoding<F> + MulBaseUnreduced<F> + 'static,
 {
     fn coefficient_packing_partials_batch(
         &self,

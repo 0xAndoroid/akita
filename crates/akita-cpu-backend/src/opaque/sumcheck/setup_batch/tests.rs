@@ -30,8 +30,8 @@ fn single_term_rounds_match_dense_reference() {
 
 fn single_term_rounds<B, E>()
 where
-    B: Field + CanonicalEncoding,
-    E: FpExtEncoding<B> + ExtField<B> + Ring + MulBaseUnreduced<B>,
+    B: Field + CanonicalEncoding + 'static,
+    E: FpExtEncoding<B> + ExtField<B> + Ring + MulBaseUnreduced<B> + 'static,
 {
     use super::super::stage3::product_table::FactoredProductTerm;
     let source = setup::<B>(512);
@@ -92,14 +92,12 @@ fn fused_preparation_scans_once_and_preserves_answers_and_proof_bytes() {
     fused_preparation::<Prime64Offset59, Ext2<Prime64Offset59>>();
 }
 
+use akita_transcript::ChallengeCodec;
+
 fn fused_preparation<B, E>()
 where
-    B: Field + CanonicalEncoding,
-    E: FpExtEncoding<B>
-        + ExtField<B>
-        + Ring
-        + MulBaseUnreduced<B>
-        + akita_transcript::ChallengeCodec,
+    B: Field + CanonicalEncoding + 'static,
+    E: FpExtEncoding<B> + ExtField<B> + Ring + MulBaseUnreduced<B> + ChallengeCodec + 'static,
 {
     let source = setup::<B>(512);
     let backend = CpuBackend::<B, E>::new(Arc::clone(&source)).unwrap();

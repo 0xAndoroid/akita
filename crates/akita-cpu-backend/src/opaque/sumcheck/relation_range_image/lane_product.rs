@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::opaque::sumcheck::{par_fold_by_grain, MIN_PARALLEL_ROUND_PAIRS};
+use std::mem::MaybeUninit;
 use std::ops::Range;
 
 pub(super) struct LaneProduct<E: Field> {
@@ -29,6 +30,21 @@ impl<E: Field> LaneProduct<E> {
         }
     }
 
+    /// Lane table `q` reusing already-allocated scratch buffers from reduced dense rounds.
+    pub(super) fn with_scratch(
+        weights: Vec<E>,
+        mut witness_scratch: Vec<E>,
+        mut weight_scratch: Vec<E>,
+    ) -> Self {
+        witness_scratch.clear();
+        weight_scratch.clear();
+        Self {
+            weights,
+            witness_scratch,
+            weight_scratch,
+        }
+    }
+
     /// Merge the coefficient-bound structured weights into the installed lane table.
     pub(super) fn prepare_weights(
         &mut self,
@@ -36,19 +52,40 @@ impl<E: Field> LaneProduct<E> {
         weight_scale: E,
         linear_terms: &mut PreparedProverLinearTerms<E>,
     ) {
+        const MIN_PARALLEL_TAIL_LEN: usize = 4096;
         let weights = &mut self.weights;
         let tail = weights.get(live..).unwrap_or_default();
-        #[cfg(feature = "parallel")]
-        let last_nonzero = tail.par_iter().position_last(|weight| !weight.is_zero());
-        #[cfg(not(feature = "parallel"))]
-        let last_nonzero = tail.iter().rposition(|weight| !weight.is_zero());
+        let last_nonzero = {
+            #[cfg(feature = "parallel")]
+            {
+                if tail.len() >= MIN_PARALLEL_TAIL_LEN {
+                    tail.par_iter().position_last(|weight| !weight.is_zero())
+                } else {
+                    tail.iter().rposition(|weight| !weight.is_zero())
+                }
+            }
+            #[cfg(not(feature = "parallel"))]
+            {
+                tail.iter().rposition(|weight| !weight.is_zero())
+            }
+        };
         let support = last_nonzero.map_or(live, |last| live + last + 1);
         weights.resize(support, E::zero());
         let (live_weights, tail) = weights.split_at_mut(live);
         if weight_scale != E::one() {
-            cfg_iter_mut!(tail).for_each(|weight| *weight *= weight_scale);
+            if tail.len() >= MIN_PARALLEL_TAIL_LEN {
+                cfg_iter_mut!(tail).for_each(|weight| *weight *= weight_scale);
+            } else {
+                for weight in tail {
+                    *weight *= weight_scale;
+                }
+            }
         }
         linear_terms.drain_into_lane_weights(live_weights, weight_scale);
+    }
+
+    pub(super) fn weights(&self) -> &[E] {
+        &self.weights
     }
 
     /// Relation weight at the fully bound lane point.
@@ -78,13 +115,13 @@ fn fold_pair<E: Fold>(values: &[E], left: usize, fold: &E::Ctx) -> E {
     E::fold_one(fold, even, odd)
 }
 
-/// Resize `buffer` to `len`, keeping its allocation when it shrinks.
-fn reuse_buffer<E: Field>(buffer: &mut Vec<E>, len: usize) {
-    if buffer.len() >= len {
-        buffer.truncate(len);
-    } else {
-        buffer.resize(len, E::zero());
+/// Prepare `buffer` to overwrite `len` slots without a serial zero-fill.
+fn prepare_uninit_buffer<E: Field>(buffer: &mut Vec<E>, len: usize) -> &mut [MaybeUninit<E>] {
+    buffer.clear();
+    if buffer.capacity() < len {
+        buffer.reserve_exact(len);
     }
+    &mut buffer.spare_capacity_mut()[..len]
 }
 
 /// Range-image and relation terms of lane pairs `pairs` over `live` witness
@@ -96,8 +133,8 @@ fn lane_product_tile<E, const FOLD: bool, const SKIP_LINEAR: bool>(
     fold: &E::Ctx,
     pairs: Range<usize>,
     live: usize,
-    witness_out: &mut [E],
-    weight_out: &mut [E],
+    witness_out: &mut [MaybeUninit<E>],
+    weight_out: &mut [MaybeUninit<E>],
 ) -> ([E; 3], RoundMessage<E>)
 where
     E: Field + Unreduced + Fold,
@@ -130,12 +167,12 @@ where
             let q1 = entry(tables.weights, right);
             if FOLD {
                 let local = left - 2 * pairs.start;
-                witness_out[local] = w0;
+                witness_out[local].write(w0);
                 if right < live {
-                    witness_out[local + 1] = w1;
+                    witness_out[local + 1].write(w1);
                 }
-                weight_out[local] = q0;
-                weight_out[local + 1] = q1;
+                weight_out[local].write(q0);
+                weight_out[local + 1].write(q1);
             }
             let dw = w1 - w0;
             let e_in = tables.eq_low[pair & low_mask];
@@ -158,8 +195,8 @@ fn run_lane_product_tile<E: Field + Unreduced + Fold>(
     skip_linear: bool,
     pairs: Range<usize>,
     live: usize,
-    witness_out: &mut [E],
-    weight_out: &mut [E],
+    witness_out: &mut [MaybeUninit<E>],
+    weight_out: &mut [MaybeUninit<E>],
 ) -> ([E; 3], RoundMessage<E>) {
     let unused = E::precompute(E::zero());
     match (fold, skip_linear) {
@@ -228,18 +265,19 @@ impl<E: Field + Unreduced + Fold> LaneProduct<E> {
             eq_low,
             eq_high,
         };
-        let tile = |task: usize, witness_out: &mut [E], weight_out: &mut [E]| {
-            let pairs = task * tile_pairs..((task + 1) * tile_pairs).min(pair_count);
-            run_lane_product_tile(
-                tables,
-                fold.as_ref(),
-                skip_linear,
-                pairs,
-                live,
-                witness_out,
-                weight_out,
-            )
-        };
+        let tile =
+            |task: usize, witness_out: &mut [MaybeUninit<E>], weight_out: &mut [MaybeUninit<E>]| {
+                let pairs = task * tile_pairs..((task + 1) * tile_pairs).min(pair_count);
+                run_lane_product_tile(
+                    tables,
+                    fold.as_ref(),
+                    skip_linear,
+                    pairs,
+                    live,
+                    witness_out,
+                    weight_out,
+                )
+            };
         let identity = || ([E::zero(); 3], RoundMessage::zero());
         let reduce = |mut left, right| {
             add_round_terms(&mut left, right);
@@ -247,13 +285,13 @@ impl<E: Field + Unreduced + Fold> LaneProduct<E> {
         };
         let (norm, relation) = if let Some(fold) = &fold {
             let weight_len = self.weights.len().div_ceil(2).max(2 * pair_count);
-            reuse_buffer(&mut self.witness_scratch, live);
-            reuse_buffer(&mut self.weight_scratch, weight_len);
-            let (head, tail) = self.weight_scratch.split_at_mut(2 * pair_count);
-            let fold_tail = |(chunk, values): (usize, &mut [E])| {
+            let witness_uninit = prepare_uninit_buffer(&mut self.witness_scratch, live);
+            let weight_uninit = prepare_uninit_buffer(&mut self.weight_scratch, weight_len);
+            let (head, tail) = weight_uninit.split_at_mut(2 * pair_count);
+            let fold_tail = |(chunk, values): (usize, &mut [MaybeUninit<E>])| {
                 let first = 2 * pair_count + chunk * TAIL_FOLD_CHUNK;
                 for (offset, value) in values.iter_mut().enumerate() {
-                    *value = fold_pair(tables.weights, 2 * (first + offset), fold);
+                    value.write(fold_pair(tables.weights, 2 * (first + offset), fold));
                 }
             };
             if tail.len() <= TAIL_FOLD_CHUNK {
@@ -265,8 +303,8 @@ impl<E: Field + Unreduced + Fold> LaneProduct<E> {
                     .enumerate()
                     .for_each(fold_tail);
             }
-            par_fold_by_grain(
-                cfg_chunks_mut!(self.witness_scratch, 2 * tile_pairs)
+            let totals = par_fold_by_grain(
+                cfg_chunks_mut!(witness_uninit, 2 * tile_pairs)
                     .zip(cfg_chunks_mut!(head, 2 * tile_pairs))
                     .enumerate(),
                 tile_pairs,
@@ -275,7 +313,15 @@ impl<E: Field + Unreduced + Fold> LaneProduct<E> {
                     reduce(totals, tile(task, witness_out, weight_out))
                 },
                 reduce,
-            )
+            );
+            // SAFETY: Every slot in `0..live` of `witness_scratch` and every slot in
+            // `0..2 * pair_count` (`head`) and `2 * pair_count..weight_len` (`tail`)
+            // of `weight_scratch` was initialized above.
+            unsafe {
+                self.witness_scratch.set_len(live);
+                self.weight_scratch.set_len(weight_len);
+            }
+            totals
         } else {
             par_fold_by_grain(
                 cfg_into_iter!(0..pair_count.div_ceil(tile_pairs)),

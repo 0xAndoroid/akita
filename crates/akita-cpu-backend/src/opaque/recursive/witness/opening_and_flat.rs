@@ -6,14 +6,14 @@ use crate::opaque::{CpuBackend, DecomposeFoldWitness};
 use crate::sources::block_digits::evaluate::{evaluate_and_fold_base, evaluate_and_fold_ring};
 use crate::sources::block_digits::{DigitShape, PackedDigits};
 use crate::sources::packed_digits::{PackedSignedDigitView, PackedSignedDigits};
-use crate::sources::poly_helpers::element_partitioned_decompose_fold;
+use crate::sources::poly_helpers::element_partitioned_decompose_fold_witnesses;
 use akita_algebra::CyclotomicRing;
 use akita_challenges::SparseChallenge;
 use akita_error::{checked, AkitaError};
 use akita_params::WitnessLayout;
 #[cfg(test)]
 use jolt_field::solinas::parallel::*;
-use jolt_field::{CanonicalEncoding, ExtField, Field};
+use jolt_field::{CanonicalEncoding, ExtField, Field, Unreduced};
 use std::marker::PhantomData;
 
 impl<F, E> crate::opaque::consumer_kernels::CpuWitnessOpeningKernel<F, E>
@@ -414,7 +414,10 @@ where
         live_block_weights: &[F],
         position_weights: &[F],
         num_positions_per_block: usize,
-    ) -> Result<(CyclotomicRing<F, D>, Vec<CyclotomicRing<F, D>>), AkitaError> {
+    ) -> Result<(CyclotomicRing<F, D>, Vec<CyclotomicRing<F, D>>), AkitaError>
+    where
+        F: Unreduced,
+    {
         let num_live_blocks = self.num_live_blocks(num_positions_per_block)?;
         evaluate_and_fold_base::<F, _, D>(
             &PackedDigits {
@@ -482,22 +485,23 @@ where
             ));
         }
 
-        let mut chunks = element_partitioned_decompose_fold::<_, D>(
+        let single_range = [0..challenges.len()];
+        let mut chunks = element_partitioned_decompose_fold_witnesses::<_, D>(
             &PackedDigits {
                 digits: self.digits,
                 num_rings: self.live_ring_elems,
             },
             challenges,
-            std::slice::from_ref(&(0..challenges.len())),
+            &single_range,
             num_positions_per_block,
             DigitShape {
                 num_digits: 1,
                 log_basis: 1,
             },
         )?;
-        Ok(DecomposeFoldWitness::from_centered_rows(
-            chunks.pop().unwrap_or_default(),
-        ))
+        Ok(chunks
+            .pop()
+            .unwrap_or_else(|| DecomposeFoldWitness::from_centered_rows::<D>(Vec::new())))
     }
 
     #[tracing::instrument(skip_all, name = "SuffixWitnessView::decompose_fold_chunked")]
@@ -525,7 +529,7 @@ where
                 AkitaError::Internal("witness fold chunk challenge range is out of bounds".into())
             })?;
         }
-        element_partitioned_decompose_fold::<_, D>(
+        element_partitioned_decompose_fold_witnesses::<_, D>(
             &PackedDigits {
                 digits: self.digits,
                 num_rings: self.live_ring_elems,
@@ -538,12 +542,6 @@ where
                 log_basis: 1,
             },
         )
-        .map(|chunks| {
-            chunks
-                .into_iter()
-                .map(DecomposeFoldWitness::from_centered_rows)
-                .collect()
-        })
     }
 }
 
@@ -675,7 +673,7 @@ where
 
 impl<F, E, const D: usize> OpeningFoldKernel<SuffixWitnessView<'_, F, D>, F, D> for CpuBackend<F, E>
 where
-    F: Field + CanonicalEncoding,
+    F: Field + CanonicalEncoding + Unreduced,
 {
     fn evaluate_and_fold(
         &self,
@@ -727,7 +725,7 @@ where
 impl<F, E, const D: usize> OpeningBatchKernel<SuffixWitnessBatchView<'_, F, D>, F, D>
     for CpuBackend<F, E>
 where
-    F: Field + CanonicalEncoding,
+    F: Field + CanonicalEncoding + Unreduced,
 {
     fn evaluate_and_fold_batch(
         &self,

@@ -14,7 +14,9 @@ use akita_params::{
     SubringCoefficientPackingGeometry,
 };
 use akita_types::DigitBlocks;
-use jolt_field::{CanonicalEncoding, Field};
+#[cfg(feature = "parallel")]
+use jolt_field::solinas::parallel::*;
+use jolt_field::{cfg_chunks_mut, CanonicalEncoding, Field};
 
 /// Fold one group's canonical partials with its single sampled subring challenge batch.
 pub(crate) fn fold_coefficient_packing_group<F: Field + jolt_field::Ring>(
@@ -22,6 +24,7 @@ pub(crate) fn fold_coefficient_packing_group<F: Field + jolt_field::Ring>(
     partials_by_claim: &[SubringCoefficientPackingPartials<F>],
     challenges: &Challenges,
 ) -> Result<CoefficientPackingFoldProduct<F>, AkitaError> {
+    let _span = tracing::info_span!("fold_coefficient_packing_group").entered();
     if partials_by_claim.len() != challenges.num_claims()
         || partials_by_claim.is_empty()
         || partials_by_claim.iter().any(|partials| {
@@ -76,9 +79,10 @@ pub(crate) fn concatenate_group_d_inputs(
         AkitaError::Internal("first canonical coefficient packing group input is missing".into())
     })?;
     let stride = first.digit_stride();
-    let mut digits = Vec::new();
-    let mut block_sizes = Vec::new();
-    for group_index in std::iter::once(first_index).chain(order) {
+    let ordered_indices: Vec<usize> = std::iter::once(first_index).chain(order).collect();
+    let mut total_digits = 0usize;
+    let mut total_blocks = 0usize;
+    for &group_index in &ordered_indices {
         let group = *group_inputs.get(group_index).ok_or_else(|| {
             AkitaError::Internal("canonical coefficient packing group input is missing".into())
         })?;
@@ -87,7 +91,32 @@ pub(crate) fn concatenate_group_d_inputs(
                 "opening groups have mixed D dimensions".into(),
             ));
         }
-        digits.extend_from_slice(group.digits());
+        total_digits = total_digits
+            .checked_add(group.digits().len())
+            .ok_or_else(|| AkitaError::Internal("concatenated D digit length overflow".into()))?;
+        total_blocks = total_blocks
+            .checked_add(group.block_sizes().len())
+            .ok_or_else(|| AkitaError::Internal("concatenated D block count overflow".into()))?;
+    }
+    const PARALLEL_COPY_CHUNK: usize = 262_144;
+    let mut digits = vec![0i8; total_digits];
+    let mut block_sizes = Vec::with_capacity(total_blocks);
+    let mut offset = 0usize;
+    for &group_index in &ordered_indices {
+        let group = group_inputs[group_index];
+        let src = group.digits();
+        let dst = &mut digits[offset..offset + src.len()];
+        if src.len() >= PARALLEL_COPY_CHUNK {
+            cfg_chunks_mut!(dst, PARALLEL_COPY_CHUNK)
+                .enumerate()
+                .for_each(|(chunk_idx, chunk)| {
+                    let start = chunk_idx * PARALLEL_COPY_CHUNK;
+                    chunk.copy_from_slice(&src[start..start + chunk.len()]);
+                });
+        } else {
+            dst.copy_from_slice(src);
+        }
+        offset += src.len();
         block_sizes.extend_from_slice(group.block_sizes());
     }
     DigitBlocks::new(digits, block_sizes, stride)
@@ -186,74 +215,48 @@ pub(crate) fn materialize_coefficient_packing_d_input<
     let params = BalancedDecomposePow2Params::new(num_digits_open, log_basis_open);
     let typed_planes = digits.typed_planes_mut::<D_D>()?;
 
-    for (claim_index, partials) in partials_by_claim.iter().enumerate() {
-        for block_index in 0..num_live_blocks {
-            let semantic_index = claim_index
-                .checked_mul(num_live_blocks)
-                .and_then(|base| base.checked_add(block_index))
-                .ok_or_else(|| {
-                    AkitaError::Internal("coefficient packing semantic block index overflow".into())
-                })?;
-            let source_start = block_index
-                .checked_mul(packing_geometry.partial_base_field_width())
-                .ok_or_else(|| {
-                    AkitaError::Internal(
-                        "coefficient packing source coordinate start overflow".into(),
-                    )
-                })?;
-            let source_end = source_start
-                .checked_add(packing_geometry.partial_base_field_width())
-                .ok_or_else(|| {
-                    AkitaError::Internal(
-                        "coefficient packing source coordinate end overflow".into(),
-                    )
-                })?;
-            let source = partials
-                .coordinates()
-                .get(source_start..source_end)
-                .ok_or_else(|| {
-                    AkitaError::Internal(
-                        "coefficient packing partial coordinates do not cover the block".into(),
-                    )
-                })?;
-            for subcolumn in 0..role_subcolumns {
-                let ring_start = subcolumn.checked_mul(D_D).ok_or_else(|| {
-                    AkitaError::Internal("coefficient packing subcolumn ring start overflow".into())
-                })?;
-                let ring_end = ring_start.checked_add(D_D).ok_or_else(|| {
-                    AkitaError::Internal("coefficient packing subcolumn ring end overflow".into())
-                })?;
-                let ring = CyclotomicRing::<F, D_D>::from_slice(
-                    source.get(ring_start..ring_end).ok_or_else(|| {
-                        AkitaError::Internal(
-                            "coefficient packing block coordinates do not cover the subcolumn"
-                                .into(),
-                        )
-                    })?,
-                );
-                let plane_start = semantic_index
-                    .checked_mul(planes_per_block)
-                    .and_then(|base| base.checked_add(subcolumn * num_digits_open))
-                    .ok_or_else(|| {
-                        AkitaError::Internal(
-                            "coefficient packing digit plane start overflow".into(),
-                        )
-                    })?;
-                let plane_end = plane_start.checked_add(num_digits_open).ok_or_else(|| {
-                    AkitaError::Internal("coefficient packing digit plane end overflow".into())
-                })?;
-                ring.balanced_decompose_pow2_i8_into_with_params(
-                    typed_planes
-                        .get_mut(plane_start..plane_end)
-                        .ok_or_else(|| {
-                            AkitaError::Internal(
-                                "coefficient packing digit plane range is out of bounds".into(),
-                            )
-                        })?,
-                    &params,
-                );
-            }
-        }
+    let partial_width = packing_geometry.partial_base_field_width();
+    let required_coords = num_live_blocks.checked_mul(partial_width).ok_or_else(|| {
+        AkitaError::Internal("coefficient packing source coordinate extent overflow".into())
+    })?;
+    if partials_by_claim
+        .iter()
+        .any(|partials| partials.coordinates().len() < required_coords)
+    {
+        return Err(AkitaError::Internal(
+            "coefficient packing partial coordinates do not cover the block".into(),
+        ));
+    }
+    let expected_planes = semantic_blocks
+        .checked_mul(planes_per_block)
+        .ok_or_else(|| {
+            AkitaError::Internal("coefficient packing digit plane count overflow".into())
+        })?;
+    if typed_planes.len() != expected_planes {
+        return Err(AkitaError::Internal(
+            "coefficient packing digit plane range is out of bounds".into(),
+        ));
+    }
+    if planes_per_block > 0 && semantic_blocks > 0 {
+        cfg_chunks_mut!(typed_planes, planes_per_block)
+            .enumerate()
+            .for_each(|(semantic_index, block_planes)| {
+                let claim_index = semantic_index / num_live_blocks;
+                let block_index = semantic_index % num_live_blocks;
+                let source_start = block_index * partial_width;
+                let source = &partials_by_claim[claim_index].coordinates()
+                    [source_start..source_start + partial_width];
+                for subcolumn in 0..role_subcolumns {
+                    let ring_start = subcolumn * D_D;
+                    let ring =
+                        CyclotomicRing::<F, D_D>::from_slice(&source[ring_start..ring_start + D_D]);
+                    let plane_start = subcolumn * num_digits_open;
+                    ring.balanced_decompose_pow2_i8_into_with_params(
+                        &mut block_planes[plane_start..plane_start + num_digits_open],
+                        &params,
+                    );
+                }
+            });
     }
     Ok(digits)
 }
@@ -537,5 +540,29 @@ mod tests {
         let concatenated = concatenate_group_d_inputs(&batch, &refs).unwrap();
         assert_eq!(concatenated.digits(), &[3, 1, 2]);
         assert_eq!(concatenated.block_sizes(), &[1, 1, 1]);
+    }
+
+    #[test]
+    fn grouped_d_input_parallel_copy_preserves_exact_order_and_tail() {
+        let precommitted = [PolynomialGroupLayout::new(8, 1)];
+        let batch =
+            OpeningClaimsLayout::from_root_groups(&precommitted, PolynomialGroupLayout::new(7, 1))
+                .unwrap();
+        let stride = 128usize;
+        // 2100 planes * 128 = 268_800 > 262_144 (parallel copy + non-multiple tail),
+        // combined with a small second group (< 262_144).
+        let big_digits: Vec<i8> = (0..2_100 * stride).map(|i| ((i % 15) as i8) - 7).collect();
+        let small_digits: Vec<i8> = (0..7 * stride).map(|i| ((i % 9) as i8) - 4).collect();
+        let groups = [
+            DigitBlocks::new(small_digits.clone(), vec![3, 4], stride).unwrap(),
+            DigitBlocks::new(big_digits.clone(), vec![1_000, 1_100], stride).unwrap(),
+        ];
+        let refs = groups.iter().collect::<Vec<_>>();
+        let concatenated = concatenate_group_d_inputs(&batch, &refs).unwrap();
+        let mut expected = Vec::with_capacity(big_digits.len() + small_digits.len());
+        expected.extend_from_slice(&big_digits);
+        expected.extend_from_slice(&small_digits);
+        assert_eq!(concatenated.digits(), expected.as_slice());
+        assert_eq!(concatenated.block_sizes(), &[1_000, 1_100, 3, 4]);
     }
 }

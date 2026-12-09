@@ -115,6 +115,44 @@ pub(super) fn digit_rows_within_digit_bound<const D: usize>(
     -bound <= i16::from(low) && i16::from(high) < bound
 }
 
+/// Digits one worker scans for their extremes; a vector of several tiles
+/// is worth waking the pool for.
+#[cfg(feature = "parallel")]
+const PARALLEL_BOUND_SCAN_TILE: usize = 1 << 20;
+
+/// Prover-only parallel variant of [`digit_rows_within_digit_bound`].
+#[inline]
+pub(super) fn digit_rows_within_digit_bound_parallel<const D: usize>(
+    rows: &[[i8; D]],
+    len: usize,
+    digit_bound: u64,
+) -> bool {
+    let bound = i16::try_from(digit_bound).unwrap_or(i16::MAX);
+    let extremes = |coefficients: &[i8]| {
+        coefficients
+            .iter()
+            .fold((i8::MAX, i8::MIN), |(low, high), &coeff| {
+                (low.min(coeff), high.max(coeff))
+            })
+    };
+    let coefficients = rows[..len.min(rows.len())].as_flattened();
+    #[cfg(feature = "parallel")]
+    let (low, high) = if coefficients.len() >= 2 * PARALLEL_BOUND_SCAN_TILE {
+        coefficients
+            .par_chunks(PARALLEL_BOUND_SCAN_TILE)
+            .map(extremes)
+            .reduce(
+                || (i8::MAX, i8::MIN),
+                |(low, high), (tile_low, tile_high)| (low.min(tile_low), high.max(tile_high)),
+            )
+    } else {
+        extremes(coefficients)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let (low, high) = extremes(coefficients);
+    -bound <= i16::from(low) && i16::from(high) < bound
+}
+
 /// Largest coefficient magnitude in the first `len` rows.
 #[inline]
 pub(crate) fn centered_rows_abs_bound<const D: usize>(rows: &[[i32; D]], len: usize) -> u64 {
@@ -151,6 +189,22 @@ pub(super) fn validate_digit_rows_for_log_basis<const D: usize>(
         Err(AkitaError::InvalidInput(format!(
             "predecomposed digit row contains a coefficient outside the balanced log_basis range {context}: log_basis={log_basis}, offending={offending:?}"
         )))
+    }
+}
+
+/// Prover-only parallel variant of [`validate_digit_rows_for_log_basis`].
+#[inline]
+pub(super) fn validate_digit_rows_for_log_basis_parallel<const D: usize>(
+    rows: &[[i8; D]],
+    len: usize,
+    log_basis: u32,
+    context: &str,
+) -> Result<(), AkitaError> {
+    let bound = 1i16 << (log_basis - 1);
+    if digit_rows_within_digit_bound_parallel(rows, len, bound as u64) {
+        Ok(())
+    } else {
+        validate_digit_rows_for_log_basis(rows, len, log_basis, context)
     }
 }
 

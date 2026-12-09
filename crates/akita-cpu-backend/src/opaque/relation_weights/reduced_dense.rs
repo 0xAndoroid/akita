@@ -118,10 +118,16 @@ where
                         "prepared subfield opening ring count mismatch".into(),
                     ));
                 }
-                let kernels = rings
-                    .iter()
-                    .map(|ring| residue_point.kernel(ring.coefficients()))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let kernels = if rings.len() >= 16 {
+                    cfg_iter!(rings)
+                        .map(|ring| residue_point.kernel(ring.coefficients()))
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    rings
+                        .iter()
+                        .map(|ring| residue_point.kernel(ring.coefficients()))
+                        .collect::<Result<Vec<_>, _>>()?
+                };
                 Ok(PositionMultiplierKernels::Subfield(kernels))
             }
         ),
@@ -298,7 +304,23 @@ where
     let setup_sources = compilation.setup_sources.as_ref().ok_or_else(|| {
         AkitaError::Internal("reduced relation requires direct setup rows".into())
     })?;
-    let mut dense = vec![E::zero(); compilation.physical_field_len];
+    let mut dense = {
+        use crate::opaque::sumcheck::{assume_initialized_fold_output, uninitialized_fold_output};
+        use std::mem::MaybeUninit;
+
+        let len = compilation.physical_field_len;
+        const ZERO_CHUNK: usize = 1 << 14;
+        if len < 2 * ZERO_CHUNK {
+            vec![E::zero(); len]
+        } else {
+            let mut out = uninitialized_fold_output::<E>(len);
+            cfg_chunks_mut!(out, ZERO_CHUNK).for_each(|chunk| {
+                chunk.fill(MaybeUninit::new(E::zero()));
+            });
+            // SAFETY: Every chunk covering `0..len` was filled with `E::zero()`.
+            unsafe { assume_initialized_fold_output(out) }
+        }
+    };
 
     for group_plan in &compilation.plan.groups {
         let group_index = group_plan.group_index;
@@ -315,13 +337,23 @@ where
             ));
         };
         let total_blocks = challenges.len();
-        let challenge_kernels = {
+        let build_challenges = || {
             let _span = tracing::info_span!("reduced_challenge_kernels").entered();
-            (0..total_blocks)
-                .map(|index| sparse_challenge_kernel::<F, E>(challenges, index, &a_residue_point))
-                .collect::<Result<Vec<_>, _>>()?
+            if total_blocks >= 16 {
+                cfg_into_iter!(0..total_blocks)
+                    .map(|index| {
+                        sparse_challenge_kernel::<F, E>(challenges, index, &a_residue_point)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            } else {
+                (0..total_blocks)
+                    .map(|index| {
+                        sparse_challenge_kernel::<F, E>(challenges, index, &a_residue_point)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            }
         };
-        let d_setup_kernels = {
+        let build_d = || {
             let _span = tracing::info_span!("reduced_d_setup_kernels").entered();
             contract_setup_residue_columns(
                 &setup_sources.d,
@@ -329,9 +361,9 @@ where
                 &compilation.plan.d_row_weights,
                 1,
                 &d_residue_point,
-            )?
+            )
         };
-        let b_setup_kernels = {
+        let build_b = || {
             let _span = tracing::info_span!("reduced_b_setup_kernels").entered();
             contract_setup_residue_columns(
                 &group_setup.b,
@@ -339,43 +371,23 @@ where
                 &group_plan.rows.b_setup_row_weights,
                 group_plan.witness.slice_count,
                 &b_residue_point,
-            )?
+            )
         };
+        let (challenge_kernels, (d_setup_kernels, b_setup_kernels)) =
+            cfg_join!(build_challenges, || cfg_join!(build_d, build_b));
+        let challenge_kernels = challenge_kernels?;
+        let d_setup_kernels = d_setup_kernels?;
+        let b_setup_kernels = b_setup_kernels?;
 
-        {
-            let _span = tracing::info_span!("reduced_et_scatter").entered();
-            let tasks = group_plan.et_scatter_tasks(&compilation.witness_layout, &mut dense, 1)?;
-            cfg_into_iter!(tasks).try_for_each(
-                |schedule::EtScatterTask {
-                     range,
-                     e: e_weights,
-                     t: t_weights,
-                 }| {
-                    let mut sink = ReducedEtSink {
-                        e_weights,
-                        t_weights,
-                        plan: group_plan,
-                        challenge_kernels: &challenge_kernels,
-                        d_setup_kernels: &d_setup_kernels,
-                        b_setup_kernels: &b_setup_kernels,
-                    };
-                    compile_et_block_range(group_plan, &range, &mut sink)
-                },
-            )?;
-        }
-        drop(challenge_kernels);
-        drop(d_setup_kernels);
-        drop(b_setup_kernels);
-
-        let opening_kernels = {
+        let build_opening = || {
             let _span = tracing::info_span!("reduced_opening_kernels").entered();
             position_multiplier_kernels::<F, E>(
                 ring_multiplier_point,
                 group_plan.witness.num_positions,
                 &a_residue_point,
-            )?
+            )
         };
-        let a_setup_kernels = {
+        let build_a = || {
             let _span = tracing::info_span!("reduced_a_setup_kernels").entered();
             contract_setup_residue_columns(
                 &group_setup.a,
@@ -383,8 +395,40 @@ where
                 &group_plan.rows.a_setup_row_weights,
                 1,
                 &a_residue_point,
-            )?
+            )
         };
+        let (et_res, (opening_kernels, a_setup_kernels)) = cfg_join!(
+            || {
+                let _span = tracing::info_span!("reduced_et_scatter").entered();
+                let tasks =
+                    group_plan.et_scatter_tasks(&compilation.witness_layout, &mut dense, 1)?;
+                cfg_into_iter!(tasks).try_for_each(
+                    |schedule::EtScatterTask {
+                         range,
+                         e: e_weights,
+                         t: t_weights,
+                     }| {
+                        let mut sink = ReducedEtSink {
+                            e_weights,
+                            t_weights,
+                            plan: group_plan,
+                            challenge_kernels: &challenge_kernels,
+                            d_setup_kernels: &d_setup_kernels,
+                            b_setup_kernels: &b_setup_kernels,
+                        };
+                        compile_et_block_range(group_plan, &range, &mut sink)
+                    },
+                )
+            },
+            || cfg_join!(build_opening, build_a)
+        );
+        et_res?;
+        drop(challenge_kernels);
+        drop(d_setup_kernels);
+        drop(b_setup_kernels);
+        let opening_kernels = opening_kernels?;
+        let a_setup_kernels = a_setup_kernels?;
+
         {
             let _span = tracing::info_span!("reduced_z_scatter").entered();
             let tasks = group_plan.z_scatter_tasks(&compilation.witness_layout, &mut dense, 1)?;

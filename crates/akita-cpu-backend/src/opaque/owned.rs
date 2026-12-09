@@ -14,6 +14,7 @@ use akita_error::AkitaError;
 use akita_params::*;
 use akita_serialization::AkitaSerialize;
 use akita_types::*;
+use jolt_field::solinas::parallel::*;
 use jolt_field::{CanonicalEncoding, ExtField, Field, Fold, MulBaseUnreduced, Ring, Unreduced};
 use std::sync::Arc;
 
@@ -223,8 +224,7 @@ where
                             batch,
                             SubringCoefficientPackingPlan { tables: &tables },
                         )?;
-                    let openings = partials
-                        .iter()
+                    let openings = cfg_iter!(partials)
                         .map(|p| {
                             crate::arithmetic::coefficient_packing_fold::coefficient_packing_scalar_opening::<F, E>(
                                 geometry,

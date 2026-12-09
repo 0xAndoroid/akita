@@ -1,6 +1,17 @@
 use super::*;
 use akita_error::checked;
 use jolt_poly::UnivariatePoly;
+use std::ops::Range;
+
+/// Inputs needed to build [`AdditionalRelationTerms`] in parallel with
+/// [`CompactQuotientPrefix::new`].
+pub(crate) struct AdditionalRelationSpec<'a, E: Field> {
+    pub(crate) domain_len: usize,
+    pub(crate) linear_weights: Vec<(usize, E)>,
+    pub(crate) binary_intervals: &'a [Range<usize>],
+    pub(crate) binary_equality_point: &'a [E],
+    pub(crate) binary_batching: E,
+}
 
 fn stage2_geometry(
     lane_bits: usize,
@@ -11,6 +22,21 @@ fn stage2_geometry(
     let coeff_count = checked::pow2(coefficient_bits)
         .ok_or_else(|| AkitaError::Internal("stage-2 coefficient width overflow".to_string()))?;
     Ok((lane_capacity, coeff_count))
+}
+
+pub(crate) struct RelationRangeImageInput<'a, E: Field> {
+    pub(crate) batching_coeff: E,
+    pub(crate) w_evals_compact: PackedSignedDigits,
+    pub(crate) stage1_point: &'a [E],
+    pub(crate) range_image_evaluation: E,
+    pub(crate) basis: usize,
+    pub(crate) relation_weights: RelationWeightOracle<E>,
+    pub(crate) live_lane_count: usize,
+    pub(crate) lane_bits: usize,
+    pub(crate) coefficient_bits: usize,
+    pub(crate) relation_linear_claim: E,
+    pub(crate) linear_terms: PreparedProverLinearTerms<E>,
+    pub(crate) prefix_device: Option<PrefixDeviceFactory<E>>,
 }
 
 impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
@@ -44,10 +70,12 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
             E::zero(),
             PreparedProverLinearTerms::zero(live_lanes, coeff_count),
             None,
+            None,
         )
     }
 
     /// Create a fused stage-2 virtual-claim + relation sumcheck prover.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(skip_all, name = "RelationRangeImageProver::new")]
     pub(crate) fn new(
@@ -63,10 +91,66 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
         relation_linear_claim: E,
         linear_terms: PreparedProverLinearTerms<E>,
         additional_relation_terms: Option<AdditionalRelationTerms<E>>,
+        prefix_device: Option<PrefixDeviceFactory<E>>,
     ) -> Result<Self, AkitaError>
     where
         E: 'static,
     {
+        Self::new_inner(
+            RelationRangeImageInput {
+                batching_coeff,
+                w_evals_compact,
+                stage1_point,
+                range_image_evaluation,
+                basis: b,
+                relation_weights,
+                live_lane_count,
+                lane_bits,
+                coefficient_bits,
+                relation_linear_claim,
+                linear_terms,
+                prefix_device,
+            },
+            additional_relation_terms,
+            None,
+        )
+    }
+
+    /// Create a fused stage-2 prover, overlapping [`AdditionalRelationTerms::new`]
+    /// and its round-0 message with [`CompactQuotientPrefix::new`] when both run.
+    #[tracing::instrument(skip_all, name = "RelationRangeImageProver::new")]
+    pub(crate) fn new_with_additional_spec(
+        input: RelationRangeImageInput<'_, E>,
+        additional_spec: Option<AdditionalRelationSpec<'_, E>>,
+    ) -> Result<Self, AkitaError>
+    where
+        E: 'static,
+    {
+        Self::new_inner(input, None, additional_spec)
+    }
+
+    fn new_inner(
+        input: RelationRangeImageInput<'_, E>,
+        mut additional_relation_terms: Option<AdditionalRelationTerms<E>>,
+        additional_spec: Option<AdditionalRelationSpec<'_, E>>,
+    ) -> Result<Self, AkitaError>
+    where
+        E: 'static,
+    {
+        let RelationRangeImageInput {
+            batching_coeff,
+            w_evals_compact,
+            stage1_point,
+            range_image_evaluation,
+            basis: b,
+            relation_weights,
+            live_lane_count,
+            lane_bits,
+            coefficient_bits,
+            relation_linear_claim,
+            linear_terms,
+            prefix_device,
+        } = input;
         let num_vars = lane_bits
             .checked_add(coefficient_bits)
             .ok_or_else(|| AkitaError::Internal("stage-2 challenge width overflow".to_string()))?;
@@ -131,63 +215,61 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
         }
         linear_terms.validate_len(witness_len)?;
 
-        // Self-consistency check: the materialized ordinary relation weights
-        // plus the structured linear weights must reproduce the combined
-        // relation claim. Packing keeps its Z contribution in the structured
-        // representation, so checking the ordinary table in isolation would
-        // reject a valid factored relation. This is a full-domain
-        // `O(lane_capacity * coeff_count)` pass, so it is gated to
-        // debug/test builds and never runs in release proving.
-        #[cfg(debug_assertions)]
-        {
-            let (ordinary_relation_sum, structured_relation_sum) =
-                (0..witness_len).fold((E::zero(), E::zero()), |(ordinary, structured), index| {
-                    let lane = index / coeff_count;
-                    let coefficient = index % coeff_count;
-                    let w = w_evals_compact
-                        .view()
-                        .get(index)
-                        .expect("debug relation witness index is in bounds");
-                    let witness = E::from_i64(i64::from(w));
-                    let relation_weight = match &relation_weights {
-                        RelationWeightOracle::QuotientFactored(factorization) => {
-                            factorization.common_alpha_factor()[coefficient]
-                                * factorization.relation_lane_weights()[lane]
-                        }
-                        RelationWeightOracle::ReducedDense(dense) => dense.evaluations()[index],
-                    };
-                    (
-                        ordinary + witness * relation_weight,
-                        structured + witness * linear_terms.get(lane, coefficient, coeff_count),
-                    )
-                });
-            let additional_claim = additional_relation_terms
-                .as_ref()
-                .map_or_else(E::zero, |terms| terms.input_claim(&w_evals_compact));
-            if ordinary_relation_sum + structured_relation_sum + additional_claim
-                != relation_linear_claim
-            {
-                return Err(AkitaError::Internal(
-                    "materialized relation weights do not match the combined relation claim".into(),
-                ));
-            }
-        }
-
         let input_claim = batching_coeff * range_image_evaluation + relation_linear_claim;
         let split_eq = GruenSplitEq::with_initial_scalar(stage1_point, batching_coeff)?;
+        let build_additional = |spec: AdditionalRelationSpec<'_, E>| -> Result<
+            (AdditionalRelationTerms<E>, Option<RoundMessage<E>>),
+            AkitaError,
+        > {
+            let terms = AdditionalRelationTerms::new(
+                &w_evals_compact,
+                spec.domain_len,
+                spec.linear_weights,
+                spec.binary_intervals,
+                spec.binary_equality_point,
+                spec.binary_batching,
+            )?;
+            let round0 = (coefficient_bits >= 2 && num_vars > 0)
+                .then(|| terms.round_message_compact(w_evals_compact.view(), &[]));
+            Ok((terms, round0))
+        };
+        let mut cached_additional_message = None;
         let mut phase = match relation_weights {
             RelationWeightOracle::QuotientFactored(weights) => {
-                let engine = CompactQuotientPrefix::new(
-                    &w_evals_compact,
-                    weights.relation_lane_weights(),
-                    &linear_terms,
-                    &split_eq,
-                    stage1_point,
-                    batching_coeff,
-                    b,
-                    live_lane_count,
-                    coefficient_bits,
-                )?;
+                let engine = if let Some(spec) = additional_spec {
+                    let (engine_res, additional_res) = cfg_join!(
+                        || CompactQuotientPrefix::new(
+                            &w_evals_compact,
+                            weights.relation_lane_weights(),
+                            &linear_terms,
+                            &split_eq,
+                            stage1_point,
+                            batching_coeff,
+                            b,
+                            live_lane_count,
+                            coefficient_bits,
+                            prefix_device,
+                        ),
+                        || build_additional(spec)
+                    );
+                    let (terms, round0) = additional_res?;
+                    additional_relation_terms = Some(terms);
+                    cached_additional_message = round0;
+                    engine_res?
+                } else {
+                    CompactQuotientPrefix::new(
+                        &w_evals_compact,
+                        weights.relation_lane_weights(),
+                        &linear_terms,
+                        &split_eq,
+                        stage1_point,
+                        batching_coeff,
+                        b,
+                        live_lane_count,
+                        coefficient_bits,
+                        prefix_device,
+                    )?
+                };
                 match engine {
                     Some(engine) => Phase::CompactPrefix {
                         witness: w_evals_compact,
@@ -216,12 +298,71 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
                     }
                 }
             }
-            RelationWeightOracle::ReducedDense(weights) => Phase::Coefficient {
-                witness: WitnessState::CompactPrefix(w_evals_compact),
-                relation: CoefficientRelation::ReducedDense(weights),
-                relation_moments: None,
-            },
+            RelationWeightOracle::ReducedDense(weights) => {
+                if let Some(spec) = additional_spec {
+                    let (terms, round0) = build_additional(spec)?;
+                    additional_relation_terms = Some(terms);
+                    cached_additional_message = round0;
+                }
+                Phase::Coefficient {
+                    witness: WitnessState::CompactPrefix(w_evals_compact),
+                    relation: CoefficientRelation::ReducedDense(weights),
+                    relation_moments: None,
+                }
+            }
         };
+
+        // Self-consistency check (debug/test builds only).
+        #[cfg(debug_assertions)]
+        {
+            let compact_ref = match &phase {
+                Phase::CompactPrefix { witness, .. }
+                | Phase::Coefficient {
+                    witness: WitnessState::CompactPrefix(witness),
+                    ..
+                } => Some(witness),
+                _ => None,
+            };
+            if let Some(compact_ref) = compact_ref {
+                let (ordinary, structured) = (0..witness_len).fold(
+                    (E::zero(), E::zero()),
+                    |(ordinary, structured), index| {
+                        let (lane, coeff) = (index / coeff_count, index % coeff_count);
+                        let witness = E::from_i64(i64::from(
+                            compact_ref.view().get(index).expect("debug witness index"),
+                        ));
+                        let relation_weight = match &phase {
+                            Phase::CompactPrefix { weights, .. }
+                            | Phase::Coefficient {
+                                relation: CoefficientRelation::Factored(weights),
+                                ..
+                            } => {
+                                weights.common_alpha_factor()[coeff]
+                                    * weights.relation_lane_weights()[lane]
+                            }
+                            Phase::Coefficient {
+                                relation: CoefficientRelation::ReducedDense(dense),
+                                ..
+                            } => dense.evaluations()[index],
+                            Phase::Lane { .. } | Phase::LaneDevice { .. } => unreachable!(),
+                        };
+                        (
+                            ordinary + witness * relation_weight,
+                            structured + witness * linear_terms.get(lane, coeff, coeff_count),
+                        )
+                    },
+                );
+                let additional_claim = additional_relation_terms
+                    .as_ref()
+                    .map_or_else(E::zero, |terms| terms.input_claim(compact_ref));
+                if ordinary + structured + additional_claim != relation_linear_claim {
+                    return Err(AkitaError::Internal(
+                        "materialized relation weights do not match the combined relation claim"
+                            .into(),
+                    ));
+                }
+            }
+        }
 
         let mut state = RelationRoundState {
             input_claim,
@@ -234,9 +375,10 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
             prev_norm_claim: batching_coeff * range_image_evaluation,
             prev_norm_poly: None,
             cached_round_message: None,
+            cached_additional_message,
             rounds_completed: 0,
         };
-        state.advance_phase(&mut phase);
+        state.advance_phase(&mut phase, None)?;
         Ok(Self { phase, state })
     }
 
@@ -251,6 +393,7 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
                 ..
             } => witness,
             Phase::CompactPrefix { .. }
+            | Phase::LaneDevice { .. }
             | Phase::Coefficient {
                 witness: WitnessState::CompactPrefix(_),
                 ..
@@ -296,6 +439,11 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
                 ..
             } => weights.terminal_weight()? + self.state.linear_terms.final_value()?,
             Phase::Lane { lane, .. } => lane.final_weight()?,
+            Phase::LaneDevice { .. } => {
+                return Err(AkitaError::Internal(
+                    "final lane witness remained on device after final fold".into(),
+                ));
+            }
         };
         let additional = self
             .state
@@ -320,24 +468,35 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
                 ..
             }
             | Phase::Lane { witness, .. } => additional.round_message_folded(witness),
+            Phase::LaneDevice { .. } => unreachable!(
+                "device lane phase caches additional relation messages during bind_challenge"
+            ),
         })
     }
 }
 
 impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
-    pub(super) fn advance_phase(&mut self, phase: &mut Phase<E>) {
+    pub(super) fn advance_phase(
+        &mut self,
+        phase: &mut Phase<E>,
+        challenge: Option<E>,
+    ) -> Result<(), AkitaError> {
         if let Phase::CompactPrefix {
             witness,
             weights,
             engine,
         } = phase
         {
-            if engine.challenges().len() >= engine.last_round() {
+            let bound = engine.challenges().len();
+            let last = engine.last_round();
+            // Without another coefficient round the device can cross straight to lane form.
+            let bind_on_device = engine.has_device() && self.coefficient_bits() == last + 1;
+            if bound == last && !bind_on_device {
                 let (folded, norm) = engine.materialize(
-                    witness.view(),
+                    witness,
                     &self.split_eq,
                     self.split_eq.prepare_linear_q_recovery(),
-                );
+                )?;
                 let mut relation =
                     engine.relation_message(weights.common_alpha_factor(), &self.linear_terms);
                 let norm_poly = self.norm_poly_from_prefix(norm);
@@ -349,11 +508,20 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
                     relation: CoefficientRelation::Factored(weights.take()),
                     relation_moments: None,
                 };
+            } else if bound > last {
+                let challenge = challenge
+                    .ok_or_else(|| AkitaError::Internal("missing last prefix challenge".into()))?;
+                let folded = engine.finish_root_prefix(challenge)?;
+                *phase = Phase::Coefficient {
+                    witness: WitnessState::FoldedSuffix(folded),
+                    relation: CoefficientRelation::Factored(weights.take()),
+                    relation_moments: None,
+                };
             }
         }
 
         if self.rounds_completed < self.coefficient_bits() {
-            return;
+            return Ok(());
         }
         if let Phase::Coefficient {
             witness, relation, ..
@@ -380,19 +548,22 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
                     .collect(),
                 WitnessState::FoldedSuffix(witness) => mem::take(witness),
             };
-            let weights = match relation {
-                CoefficientRelation::Factored(weights) => weights.take_lane_weights(),
-                CoefficientRelation::ReducedDense(weights) => weights.take_evaluations(),
+            let lane = match relation {
+                CoefficientRelation::Factored(weights) => {
+                    LaneProduct::new(weights.take_lane_weights())
+                }
+                CoefficientRelation::ReducedDense(weights) => {
+                    let (evals, witness_scratch, weight_scratch) = weights.take_lane_buffers();
+                    LaneProduct::with_scratch(evals, witness_scratch, weight_scratch)
+                }
             };
-            *phase = Phase::Lane {
-                witness,
-                lane: LaneProduct::new(weights),
-            };
+            *phase = Phase::Lane { witness, lane };
             // The transition is installed before scanning or modifying weights.
             if let Phase::Lane { lane, .. } = phase {
                 lane.prepare_weights(self.live_lane_count, weight_scale, &mut self.linear_terms);
             }
         }
+        Ok(())
     }
 
     #[inline]

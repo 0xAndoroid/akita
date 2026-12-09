@@ -2,9 +2,11 @@ use std::ops::Range;
 
 use akita_error::AkitaError;
 use akita_types::{RelationWeightContribution, RelationWeightEvent};
+use jolt_field::solinas::parallel::*;
 use jolt_field::Field;
 
 use super::split_disjoint_mut;
+use crate::opaque::sumcheck::{assume_initialized_fold_output, uninitialized_fold_output};
 
 /// Relation weights accumulated per relation coefficient lane.
 ///
@@ -125,8 +127,23 @@ impl<E: Field> RelationLaneWeights<E> {
                 "relation alpha powers do not cover one coefficient block".into(),
             ));
         }
+        const MIN_PARALLEL_ZERO_LANES: usize = 1 << 14;
+        let lanes = if lane_capacity < MIN_PARALLEL_ZERO_LANES {
+            vec![E::zero(); lane_capacity]
+        } else {
+            let mut lanes = uninitialized_fold_output(lane_capacity);
+            let zero = E::zero();
+            cfg_chunks_mut!(lanes, 1 << 13).for_each(|chunk| {
+                for slot in chunk {
+                    let _ = slot.write(zero);
+                }
+            });
+            // SAFETY: `cfg_chunks_mut!` visits every slot of `lanes` once and
+            // writes `zero` into each entry.
+            unsafe { assume_initialized_fold_output(lanes) }
+        };
         Ok(Self {
-            lanes: vec![E::zero(); lane_capacity],
+            lanes,
             alpha_powers,
             relation_coefficient_block_len,
             setup_is_deferred,

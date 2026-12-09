@@ -14,19 +14,34 @@ mod portable_witness;
 pub(crate) mod setup;
 pub(crate) mod sources;
 mod validation;
+pub use arithmetic::coefficient_packing::{
+    CoefficientPackingDevice, DensePackingInput, PackedDigitsPackingInput,
+    COEFFICIENT_PACKING_DEVICE,
+};
+pub use arithmetic::PublicMatrixTransforms;
 pub use portable_witness::{CompressionWitnessFragment, PortableWitnessPatch};
 
 use akita_algebra::CyclotomicRing;
 use akita_error::{checked, AkitaError};
 use akita_types::RingVec;
-use jolt_field::Field;
+use jolt_field::{Field, Prime128Offset6A23801F};
+use std::any::TypeId;
+use std::mem::ManuallyDrop;
 
 pub(crate) use akita_prover::protocol;
 pub use commitment::{
     GroupContext, PortableCompressionOutput, PortableCompressionState, SetupPrefixProverRegistry,
     SetupPrefixSlot,
 };
+pub use kernels::linear::{
+    CyclicMatrixView, CyclicQuotientDevice, DigitMatVecDevice, DigitMatVecFieldDeviceFactory,
+    DigitMatVecFieldMatrix, MultiSliceCyclicInput, PackedZeroCopyInput, SingleI8NttInput,
+    CYCLIC_QUOTIENT_DEVICE, DIGIT_MAT_VEC_FIELD_DEVICE,
+};
 pub use opaque::standalone;
+pub use opaque::sumcheck::stage3::{
+    Stage3ContractCoeffsInput, Stage3ContractIndicesInput, Stage3SetupDevice, STAGE3_SETUP_DEVICE,
+};
 pub use opaque::{
     evaluate_root_polynomial, CpuBackend, CpuExportPacket, CpuImportPacket, CpuPacketDescriptor,
     CpuPacketSections, PreparedCrtNttProfile, PreparedNttCacheMetric, RootPolyMeta, RootPolyShape,
@@ -34,7 +49,10 @@ pub use opaque::{
 };
 pub use opaque::{CommitOutput, CommitmentHandle, CpuSource, SourceHandle};
 pub use setup::AkitaProverSetup;
-pub use sources::{DensePoly, OneHotIndex, OneHotPoly, OneHotSource};
+pub use sources::{
+    DecomposeFoldDevice, DenseDecomposeFoldInput, DensePoly, OneHotIndex, OneHotPoly, OneHotSource,
+    DECOMPOSE_FOLD_DEVICE,
+};
 
 /// Extension contracts for application-owned CPU polynomial sources.
 ///
@@ -52,6 +70,13 @@ pub mod custom_source {
         ExternalInnerCommitmentOperation, ExternalOperationIdentity, PolynomialRepresentation,
         PolynomialTypeSelection, PreparedExternalInnerCommitment, SignedBlockDecoder, SignedBlocks,
     };
+    pub use crate::opaque::sumcheck::digit_range::{
+        OctetClassTerms, RangeDevice, RangeDeviceFactory, RangeDeviceRound, RangePrefixWeights,
+        ResidentPrefixWeights,
+    };
+    pub use crate::opaque::sumcheck::relation_range_image::{
+        LaneRoundTotals, PrefixDevice, PrefixDeviceFactory, PrefixScanOutput, PrefixSourceSegment,
+    };
     pub use crate::opaque::{
         aggregate_decompose_fold_witnesses, CommitInnerPlan, CpuFoldResponses,
         DecomposeFoldBatchPlan, DecomposeFoldPlan, DecomposeFoldWitness, OpeningBatchKernel,
@@ -61,6 +86,7 @@ pub mod custom_source {
     };
     pub use crate::page_aligned::{PageAlignedBuffer, PAGE_ALIGN_BYTES};
     pub use crate::sources::onehot::OneHotBatchView;
+    pub use crate::sources::packed_digits::PackedDigitsBacking;
     pub use crate::sources::poly::{
         RootOpeningSource, RootPolyMeta, RootPolyShape, SourceCoefficients,
     };
@@ -72,11 +98,38 @@ pub mod custom_source {
 #[doc(hidden)]
 pub mod benchmark_support {
     pub use crate::arithmetic::extension_opening_reduction::tensor_column_partials_from_base_evals;
+    pub use crate::arithmetic::CyclicNttSlot;
     pub use crate::kernels::linear::{
         centered_quotient_rows_with_i16_tail, fused_split_eq_quotients_prover_bounds,
         mat_vec_mul_ntt_digits_i8, FusedQuotientRows,
     };
     pub use crate::sources::poly_helpers::balanced_ring_decompose_fold_partitioned;
+}
+
+pub(crate) fn as_fp128_slice<T: 'static>(values: &[T]) -> Option<&[Prime128Offset6A23801F]> {
+    if TypeId::of::<T>() != TypeId::of::<Prime128Offset6A23801F>() {
+        return None;
+    }
+    // SAFETY: `TypeId` equality guarantees `T` and `Prime128Offset6A23801F` are identical.
+    Some(unsafe {
+        std::slice::from_raw_parts(
+            values.as_ptr().cast::<Prime128Offset6A23801F>(),
+            values.len(),
+        )
+    })
+}
+
+pub(crate) fn cast_fp128_vec<F: Field + 'static>(values: Vec<Prime128Offset6A23801F>) -> Vec<F> {
+    assert_eq!(TypeId::of::<F>(), TypeId::of::<Prime128Offset6A23801F>());
+    let mut values = ManuallyDrop::new(values);
+    // SAFETY: `TypeId` equality guarantees `F` and `Prime128Offset6A23801F` are identical.
+    unsafe {
+        Vec::from_raw_parts(
+            values.as_mut_ptr().cast::<F>(),
+            values.len(),
+            values.capacity(),
+        )
+    }
 }
 
 /// Prover-side output of the inner Ajtai commit step.
