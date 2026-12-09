@@ -9,6 +9,7 @@ mod cache;
 pub(crate) mod commitment;
 pub(crate) mod kernels;
 pub(crate) mod opaque;
+pub mod page_aligned;
 mod portable_witness;
 pub(crate) mod setup;
 pub(crate) mod sources;
@@ -58,6 +59,7 @@ pub mod custom_source {
         SubringCoefficientPackingBatchKernel, SubringCoefficientPackingPartials,
         SubringCoefficientPackingPlan,
     };
+    pub use crate::page_aligned::{PageAlignedBuffer, PAGE_ALIGN_BYTES};
     pub use crate::sources::onehot::OneHotBatchView;
     pub use crate::sources::poly::{
         RootOpeningSource, RootPolyMeta, RootPolyShape, SourceCoefficients,
