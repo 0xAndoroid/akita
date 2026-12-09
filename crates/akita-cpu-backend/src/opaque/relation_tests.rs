@@ -309,6 +309,21 @@ fn structured_reduced_evaluation(
         fixture.geometry,
     )
     .expect("setup contribution plan");
+    {
+        let ref_w = setup_plan
+            .materialize_setup_index_weights(fixture.alpha)
+            .expect("reference setup index weights");
+        let padded = setup_plan.required().next_power_of_two();
+        let fast_w = crate::opaque::sumcheck::stage3::materialize_setup_index_weights_fast(
+            &setup_plan,
+            fixture.alpha,
+            padded,
+        )
+        .expect("fast setup index weights");
+        assert!(ref_w.iter().any(|v| !v.is_zero()));
+        assert_eq!(&fast_w[..setup_plan.required()], ref_w.as_slice());
+        assert!(fast_w[setup_plan.required()..].iter().all(|v| v.is_zero()));
+    }
     let scan = DirectScan::new(
         setup_plan,
         PreparedCoefficientFunctional::reduced_evaluation(

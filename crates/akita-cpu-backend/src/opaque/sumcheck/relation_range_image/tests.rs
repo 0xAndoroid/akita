@@ -1,3 +1,4 @@
+mod device_capacity;
 mod lane_product;
 mod reduced_dense;
 mod reference;
