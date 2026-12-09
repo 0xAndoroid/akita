@@ -113,6 +113,25 @@ pub(crate) trait I16Rows<const D: usize>: Sync {
         shape: DigitShape,
         s: &'a mut Self::I16Scratch,
     ) -> Result<&'a [[i16; D]], AkitaError>;
+
+    /// Whether every coefficient produced by [`Self::i16_rows`] is bounded by
+    /// `balanced_signed_digit_abs_bound(shape.log_basis)` by construction.
+    fn guarantees_balanced_i16_digits(&self, _shape: DigitShape) -> bool {
+        false
+    }
+
+    /// Decompose one ring directly into `dst` (length `shape.num_digits`).
+    fn decompose_ring_i16_into(
+        &self,
+        ring: usize,
+        shape: DigitShape,
+        dst: &mut [[i16; D]],
+    ) -> Result<(), AkitaError> {
+        let mut scratch = self.i16_scratch(shape, 1);
+        let rows = self.i16_rows(ring..ring + 1, shape, &mut scratch)?;
+        dst.copy_from_slice(&rows[..shape.num_digits]);
+        Ok(())
+    }
 }
 
 fn bounded_i8_digit_span(digit_abs_bound: u64) -> I8DigitSpan {
@@ -296,6 +315,18 @@ impl<F: Field + CanonicalEncoding, const D: usize> I16Rows<D> for LiveRings<'_, 
         }
         s[width..].fill([0; D]);
         Ok(s)
+    }
+    fn guarantees_balanced_i16_digits(&self, _shape: DigitShape) -> bool {
+        true
+    }
+    fn decompose_ring_i16_into(
+        &self,
+        ring: usize,
+        _shape: DigitShape,
+        dst: &mut [[i16; D]],
+    ) -> Result<(), AkitaError> {
+        self.coeffs[ring].balanced_decompose_pow2_i16_into(dst, self.params);
+        Ok(())
     }
 }
 
