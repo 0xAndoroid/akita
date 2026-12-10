@@ -757,11 +757,7 @@ mod histogram_tests {
         assert!(matches!(
             OctetPrefix::new(
                 PackedSignedDigits::from_i8_digits_auto(vec![1; 8]),
-                &tau,
-                &split_eq,
-                4,
-                RangePoly::Quadratic,
-                None,
+                &tau, &split_eq, 4, RangePoly::Quadratic, None,
             ), Err(AkitaError::Internal(message))
                 if message == "octet prefix has fewer than four rounds"
         ));
@@ -838,9 +834,16 @@ mod histogram_tests {
     }
 
     #[test]
-    fn octet_pair_class_weights_match_reference() {
+    fn octet_pair_class_weights_match_low_diversity_reference() {
         assert_pair_class_weights_match_reference(|_| 1);
-        assert_pair_class_weights_match_reference(|digit| (((digit / 8) >> (digit % 8)) & 1) as i8);
+    }
+
+    #[test]
+    fn octet_pair_class_weights_match_high_diversity_reference() {
+        assert_pair_class_weights_match_reference(|digit| {
+            let octet = digit / 8;
+            ((octet >> (digit % 8)) & 1) as i8
+        });
     }
 
     #[test]

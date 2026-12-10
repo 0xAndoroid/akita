@@ -92,12 +92,15 @@ fn fused_preparation_scans_once_and_preserves_answers_and_proof_bytes() {
     fused_preparation::<Prime64Offset59, Ext2<Prime64Offset59>>();
 }
 
-use akita_transcript::ChallengeCodec;
-
 fn fused_preparation<B, E>()
 where
     B: Field + CanonicalEncoding + 'static,
-    E: FpExtEncoding<B> + ExtField<B> + Ring + MulBaseUnreduced<B> + ChallengeCodec + 'static,
+    E: FpExtEncoding<B>
+        + ExtField<B>
+        + Ring
+        + MulBaseUnreduced<B>
+        + akita_transcript::ChallengeCodec
+        + 'static,
 {
     let source = setup::<B>(512);
     let backend = CpuBackend::<B, E>::new(Arc::clone(&source)).unwrap();

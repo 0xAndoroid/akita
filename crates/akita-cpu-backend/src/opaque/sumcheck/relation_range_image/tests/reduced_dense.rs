@@ -23,6 +23,13 @@ fn expected_final_claim_rejects_unfinished_prover_without_panicking() {
         if message == "final witness remained compact after final fold"));
 }
 
+#[test]
+fn reduced_dense_oracle_matches_factored_stage2_across_all_rounds() {
+    let witness = (0..5 * 4).map(|i| ((i * 5 + 3) % 8) as i8 - 4).collect();
+    let challenges: Vec<F> = (0..5).map(|r| F::from_u64(71 + r as u64)).collect();
+    assert_reduced_dense_matches_factored(3, 2, 5, F::from_u64(53), witness, &challenges);
+}
+
 fn assert_reduced_dense_matches_factored(
     lane_bits: usize,
     coefficient_bits: usize,
@@ -33,15 +40,15 @@ fn assert_reduced_dense_matches_factored(
 ) {
     let coeff_count = 1usize << coefficient_bits;
     let lane_capacity = 1usize << lane_bits;
-    let stage1_point: Vec<F> = (0..lane_bits + coefficient_bits)
-        .map(|i| F::from_u64(13 + 5 * i as u64))
-        .collect();
-    let common: Vec<F> = (0..coeff_count)
-        .map(|i| F::from_u64(31 + 3 * i as u64))
-        .collect();
-    let lanes: Vec<F> = (0..lane_capacity)
-        .map(|i| F::from_u64(47 + 7 * i as u64))
-        .collect();
+    let stage1_point = (0..lane_bits + coefficient_bits)
+        .map(|index| F::from_u64(13 + 5 * index as u64))
+        .collect::<Vec<_>>();
+    let common = (0..coeff_count)
+        .map(|index| F::from_u64(31 + 3 * index as u64))
+        .collect::<Vec<_>>();
+    let lanes = (0..lane_capacity)
+        .map(|index| F::from_u64(47 + 7 * index as u64))
+        .collect::<Vec<_>>();
     let params = Stage2Params {
         stage1_point: &stage1_point,
         b: 8,
@@ -66,8 +73,8 @@ fn assert_reduced_dense_matches_factored(
     );
     let mut dense_weights = vec![F::zero(); lane_capacity * coeff_count];
     for lane in 0..lane_capacity {
-        for c in 0..coeff_count {
-            dense_weights[lane * coeff_count + c] = common[c] * lanes[lane];
+        for coefficient in 0..coeff_count {
+            dense_weights[lane * coeff_count + coefficient] = common[coefficient] * lanes[lane];
         }
     }
     let mut dense = RelationRangeImageProver::new(
@@ -105,13 +112,6 @@ fn assert_reduced_dense_matches_factored(
     );
     assert_eq!(dense.expected_final_claim().unwrap(), claim);
     assert_eq!(factored.expected_final_claim().unwrap(), claim);
-}
-
-#[test]
-fn reduced_dense_oracle_matches_factored_stage2_across_all_rounds() {
-    let witness = (0..5 * 4).map(|i| ((i * 5 + 3) % 8) as i8 - 4).collect();
-    let challenges: Vec<F> = (0..5).map(|r| F::from_u64(71 + r as u64)).collect();
-    assert_reduced_dense_matches_factored(3, 2, 5, F::from_u64(53), witness, &challenges);
 }
 
 #[test]
