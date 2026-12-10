@@ -1,6 +1,7 @@
 use super::trace_prefix::two_source_linear_terms;
 use super::*;
 use crate::sources::packed_digits::PackedDigitsBacking;
+use akita_algebra::offset_eq::eq_eval_at_index;
 use akita_sumcheck::SumcheckKernel;
 use std::sync::Arc;
 
@@ -55,7 +56,6 @@ fn assert_prover_matches_cpu(
     mut cpu: RelationRangeImageProver<F>,
     mut candidate: RelationRangeImageProver<F>,
     rounds: usize,
-    check_final_claim: bool,
     ctx: &str,
 ) {
     let mut claim = SumcheckKernel::input_claim(&cpu);
@@ -73,13 +73,8 @@ fn assert_prover_matches_cpu(
         candidate.final_w_eval().unwrap(),
         cpu.final_w_eval().unwrap()
     );
-    assert_eq!(
-        candidate.expected_final_claim().unwrap(),
-        cpu.expected_final_claim().unwrap()
-    );
-    if check_final_claim {
-        assert_eq!(candidate.expected_final_claim().unwrap(), claim);
-    }
+    assert_eq!(cpu.expected_final_claim().unwrap(), claim, "{ctx}");
+    assert_eq!(candidate.expected_final_claim().unwrap(), claim, "{ctx}");
 }
 
 const REFUSE_NORM0: usize = 10;
@@ -185,7 +180,7 @@ fn build_norm_prover(
     let binary_point: Vec<F> = (0..lane_bits + coefficient_bits)
         .map(|i| F::from_u64(31 + 5 * i as u64))
         .collect();
-    let additional = with_additional.then(|| {
+    let (additional, additional_claim) = if with_additional {
         let step = ((live_lanes * coeffs + 5000).min(domain_len) - 16) / 3000;
         let mut indices: Vec<usize> = (0..3000)
             .flat_map(|k| [Some(k * step + 12), (k % 3 == 0).then_some(k * step + 13)])
@@ -193,18 +188,40 @@ fn build_norm_prover(
             .collect();
         indices.sort_unstable();
         indices.dedup();
-        AdditionalRelationSpec {
+        let linear_weights: Vec<_> = indices
+            .into_iter()
+            .enumerate()
+            .map(|(k, index)| (index, F::from_u64(41 + k as u64)))
+            .collect();
+        let digit = |index| {
+            digits
+                .get(index)
+                .copied()
+                .map_or_else(F::zero, |raw| F::from_i64(i64::from(raw)))
+        };
+        let linear_claim: F = linear_weights
+            .iter()
+            .map(|&(index, weight)| digit(index) * weight)
+            .sum();
+        let binary_batching = F::from_u64(77);
+        let binary_claim: F = binary_interval
+            .clone()
+            .map(|index| {
+                let w = digit(index);
+                eq_eval_at_index(&binary_point, index) * w * (w + F::one())
+            })
+            .sum();
+        let spec = AdditionalRelationSpec {
             domain_len,
-            linear_weights: indices
-                .into_iter()
-                .enumerate()
-                .map(|(k, index)| (index, F::from_u64(41 + k as u64)))
-                .collect(),
+            linear_weights,
             binary_intervals: std::slice::from_ref(&binary_interval),
             binary_equality_point: &binary_point,
-            binary_batching: F::from_u64(77),
-        }
-    });
+            binary_batching,
+        };
+        (Some(spec), linear_claim + binary_batching * binary_claim)
+    } else {
+        (None, F::zero())
+    };
     RelationRangeImageProver::new_with_additional_spec(
         RelationRangeImageInput {
             batching_coeff: F::from_u64(11),
@@ -218,7 +235,7 @@ fn build_norm_prover(
             live_lane_count: live_lanes,
             lane_bits,
             coefficient_bits,
-            relation_linear_claim: relation + evaluation_trace,
+            relation_linear_claim: relation + evaluation_trace + additional_claim,
             linear_terms: structured,
             prefix_device: factory,
         },
@@ -238,7 +255,6 @@ fn round_capacity_refusal_matches_cpu_for_both_prefix_handoffs() {
                 build_norm_prover(5, 3, coefficient_bits, false, None),
                 build_norm_prover(5, 3, coefficient_bits, false, Some(factory)),
                 3 + coefficient_bits,
-                true,
                 &format!("coefficient bits {coefficient_bits}"),
             );
         }
@@ -446,7 +462,6 @@ mod lane_device {
                 Some(host_lane_factory::<MODE>),
             ),
             lane_bits + 6,
-            !with_additional,
             &format!("mode {MODE}, additional {with_additional}"),
         );
         std::array::from_fn(|i| COUNTERS[i].load(Ordering::SeqCst))
