@@ -433,7 +433,7 @@ impl<E: Field + Ring + Unreduced + Fold> SumcheckKernel<E> for RelationRangeImag
                 let linear_terms = &mut self.state.linear_terms;
                 let try_device_lane = live_lane_count > HOST_LANE_TAIL
                     && self.state.rounds_completed < self.state.num_vars;
-                let prep_host = || {
+                let mut prep_host = || {
                     if let Some(terms) = additional.as_mut() {
                         terms.bind(r);
                     }
@@ -441,7 +441,7 @@ impl<E: Field + Ring + Unreduced + Fold> SumcheckKernel<E> for RelationRangeImag
                 };
                 let (folded, lane) = if try_device_lane {
                     let (dev_res, ()) =
-                        cfg_join!(|| engine.finish_root_prefix_device(r), prep_host);
+                        cfg_join!(|| engine.finish_root_prefix_device(r), &mut prep_host);
                     self.state.additional_relation_terms = additional;
                     if let Some(mut device) = dev_res? {
                         let (first, second) = self.state.split_eq.remaining_eq_tables();
@@ -470,7 +470,8 @@ impl<E: Field + Ring + Unreduced + Fold> SumcheckKernel<E> for RelationRangeImag
                         (engine.finish_root_prefix(r)?, lane)
                     }
                 } else {
-                    let (folded_res, ()) = cfg_join!(|| engine.finish_root_prefix(r), prep_host);
+                    let (folded_res, ()) =
+                        cfg_join!(|| engine.finish_root_prefix(r), &mut prep_host);
                     self.state.additional_relation_terms = additional;
                     (folded_res?, lane)
                 };

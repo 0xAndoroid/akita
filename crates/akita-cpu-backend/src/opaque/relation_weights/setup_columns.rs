@@ -312,6 +312,7 @@ where
     }
 
     const MAX_TILE_COLS: usize = 8;
+    #[cfg(feature = "parallel")]
     const MIN_PARALLEL_WORK: usize = 4096;
     let target_tasks = crate::opaque::sumcheck::parallel_tasks(2).max(1);
     let tile_cols = (column_count / target_tasks).clamp(1, MAX_TILE_COLS);

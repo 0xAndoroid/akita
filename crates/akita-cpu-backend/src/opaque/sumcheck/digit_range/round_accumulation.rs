@@ -7,6 +7,7 @@ pub(super) const MIN_PARALLEL_PAIR_WORK: usize = 256;
 pub(super) trait PairSumAcc<E: Field + Unreduced>: Copy + Send + Sync {
     fn zero() -> Self;
     fn add_mul(&mut self, lhs: E, rhs: E);
+    #[cfg(feature = "parallel")]
     fn add_assign(&mut self, other: Self);
     fn reduce(self) -> E;
 }
@@ -23,6 +24,7 @@ impl<E: Field + Unreduced> PairSumAcc<E> for ExactAcc<E> {
     fn add_mul(&mut self, lhs: E, rhs: E) {
         self.0 += lhs.mul_unreduced(rhs);
     }
+    #[cfg(feature = "parallel")]
     #[inline(always)]
     fn add_assign(&mut self, other: Self) {
         self.0 += other.0;
@@ -45,6 +47,7 @@ impl<E: Field + Unreduced> PairSumAcc<E> for DirectAcc<E> {
     fn add_mul(&mut self, lhs: E, rhs: E) {
         self.0 += lhs * rhs;
     }
+    #[cfg(feature = "parallel")]
     #[inline(always)]
     fn add_assign(&mut self, other: Self) {
         self.0 += other.0;
@@ -55,6 +58,7 @@ impl<E: Field + Unreduced> PairSumAcc<E> for DirectAcc<E> {
     }
 }
 
+#[cfg(feature = "parallel")]
 #[inline(always)]
 pub(super) fn sum_acc_array<E: Field + Unreduced, A: PairSumAcc<E>, const N: usize>(
     mut left: [A; N],

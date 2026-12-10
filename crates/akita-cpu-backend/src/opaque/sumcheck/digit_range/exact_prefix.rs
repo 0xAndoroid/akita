@@ -1,9 +1,11 @@
-use super::round_accumulation::{
-    sum_acc_array, DirectAcc, ExactAcc, PairSumAcc, MIN_PARALLEL_PAIR_WORK,
-};
+#[cfg(feature = "parallel")]
+use super::round_accumulation::sum_acc_array;
+use super::round_accumulation::{DirectAcc, ExactAcc, PairSumAcc, MIN_PARALLEL_PAIR_WORK};
 use crate::opaque::sumcheck::{assume_initialized_fold_output, uninitialized_fold_output};
 use akita_error::AkitaError;
-use jolt_field::{solinas::parallel::*, Field, Unreduced};
+#[cfg(feature = "parallel")]
+use jolt_field::solinas::parallel::*;
+use jolt_field::{Field, Unreduced};
 use std::mem::MaybeUninit;
 
 const EXACT_PREFIX_SEQUENTIAL_LEN: usize = 1 << 10;
