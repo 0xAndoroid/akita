@@ -50,7 +50,7 @@ fn bench_dense_shape<F, E, const D: usize>(
     positions_per_block: usize,
 ) where
     F: Field + CanonicalEncoding,
-    E: ExtField<F> + FpExtEncoding<F> + MulBaseUnreduced<F>,
+    E: ExtField<F> + FpExtEncoding<F> + MulBaseUnreduced<F> + 'static,
 {
     let source_len = num_positions * D;
     let source_num_vars = source_len.trailing_zeros() as usize;
