@@ -26,7 +26,11 @@ where
         plan: RingSwitchRelationPlan,
     ) -> Result<RingSwitchRelationRows<F, D>, AkitaError>;
 
-    fn relation_b_multi_slice_cyclic_rows(
+    /// # Safety
+    /// If `t_hat_backing_bytes` is supplied, `t_hat_planes` must start at the
+    /// beginning of that page-aligned allocation and have that many initialized,
+    /// immutable bytes for the duration of the call.
+    unsafe fn relation_b_multi_slice_cyclic_rows(
         &self,
         prepared: &Self::PreparedSetup,
         t_hat_planes: &[[i8; D]],

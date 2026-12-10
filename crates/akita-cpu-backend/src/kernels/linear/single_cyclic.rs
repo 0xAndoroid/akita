@@ -31,8 +31,9 @@ fn try_device_single_i8_ntt<F: Field + CanonicalEncoding, const K: usize, const 
         digits_flat: vec[..num_cols].as_flattened(),
         digit_bound,
     };
-    // SAFETY: When `matrix_backing_bytes` / `matrix_device_cache` are `Some`, they come from
-    // `PageAlignedBuffer`, which guarantees 16 KiB alignment and drop-before-free cache order.
+    // SAFETY: when `matrix_backing_bytes` is `Some`, the matrix view borrows its
+    // PageAlignedBuffer, which guarantees 16 KiB alignment and destroys the cached value
+    // before mutating or freeing its pages.
     let result = unsafe { device.single_i8_ntt(&input) }?;
     Some(
         result

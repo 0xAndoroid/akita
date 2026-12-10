@@ -879,18 +879,22 @@ where
                             } else {
                                 let _span =
                                     tracing::info_span!("relation_b_multi_slice_cyclic").entered();
-                                RingSwitchRelationKernel::relation_b_multi_slice_cyclic_rows(
-                                    backend,
-                                    prepared,
-                                    t_hat_planes,
-                                    task.group.t_hat.digits_page_aligned_bytes(),
-                                    &MultiSliceBPlan {
-                                        physical_n_b: task.physical_n_b,
-                                        planes_per_claim: task.planes_per_claim,
-                                        geometry: &task.slice_geometry,
-                                        log_basis_outer: task.log_basis_outer,
-                                    },
-                                )?
+                                // SAFETY: `typed_planes` borrows the complete digit slice;
+                                // the optional extent comes from the same owning PageAlignedBuffer.
+                                unsafe {
+                                    RingSwitchRelationKernel::relation_b_multi_slice_cyclic_rows(
+                                        backend,
+                                        prepared,
+                                        t_hat_planes,
+                                        task.group.t_hat.digits_page_aligned_bytes(),
+                                        &MultiSliceBPlan {
+                                            physical_n_b: task.physical_n_b,
+                                            planes_per_claim: task.planes_per_claim,
+                                            geometry: &task.slice_geometry,
+                                            log_basis_outer: task.log_basis_outer,
+                                        },
+                                    )
+                                }?
                             };
                             if b_cyclic.len() != task.n_b {
                                 return Err(AkitaError::Internal(

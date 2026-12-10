@@ -107,7 +107,12 @@ fn cached_b_a_rows<F: Field + CanonicalEncoding, const D: usize>(
 
 /// Returns `(rows, is_cyclic)`. Uses the cyclic-only device path when accepted;
 /// falls back to CPU `relation_b_a_rows` returning quotients directly.
-pub(crate) fn relation_a_rows_or_cyclic<F: Field + CanonicalEncoding, E, const D: usize>(
+///
+/// # Safety
+/// If `z_backing_bytes` is supplied, `z` must start at the beginning of that
+/// page-aligned backing allocation and have that many initialized, immutable bytes
+/// for the duration of the call.
+pub(crate) unsafe fn relation_a_rows_or_cyclic<F: Field + CanonicalEncoding, E, const D: usize>(
     backend: &CpuBackend<F, E>,
     prepared: &CpuPreparedSetup<F>,
     z: &[[i32; D]],
@@ -126,8 +131,10 @@ pub(crate) fn relation_a_rows_or_cyclic<F: Field + CanonicalEncoding, E, const D
             NttCacheKey::from_matrix_shape(D, n_a, z.len(), NttTransformDomain::Cyclic)?;
         let cyclic_rows =
             prepared.with_shared_cyclic_ntt::<D, _>(cyclic_requirement, |cyclic_ntt| {
-                match centered_cyclic_rows::<F, D>(cyclic_ntt, n_a, z, z_backing_bytes, z_inf_norm)
-                {
+                // SAFETY: the caller guarantees the optional Z backing extent.
+                match unsafe {
+                    centered_cyclic_rows::<F, D>(cyclic_ntt, n_a, z, z_backing_bytes, z_inf_norm)
+                } {
                     Some(res) => res.map(Some),
                     None => Ok(None),
                 }
@@ -282,7 +289,7 @@ where
         })
     }
 
-    fn relation_b_multi_slice_cyclic_rows(
+    unsafe fn relation_b_multi_slice_cyclic_rows(
         &self,
         prepared: &Self::PreparedSetup,
         t_hat_planes: &[[i8; D]],
@@ -304,12 +311,15 @@ where
             )?;
             let device_rows =
                 prepared.with_shared_cyclic_ntt::<D, _>(cyclic_requirement, |cyclic_ntt| {
-                    match try_multi_slice_i8_cyclic_rows_device::<F, D>(
-                        cyclic_ntt,
-                        t_hat_planes,
-                        t_hat_backing_bytes,
-                        plan,
-                    ) {
+                    // SAFETY: the caller guarantees the optional digit-plane backing extent.
+                    match unsafe {
+                        try_multi_slice_i8_cyclic_rows_device::<F, D>(
+                            cyclic_ntt,
+                            t_hat_planes,
+                            t_hat_backing_bytes,
+                            plan,
+                        )
+                    } {
                         Some(res) => res.map(Some),
                         None => Ok(None),
                     }

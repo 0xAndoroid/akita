@@ -295,14 +295,18 @@ impl<F: Field> CpuAcceptedFold<F> {
                 self.global.centered_coeffs_flat().len(),
             )));
         }
-        let (rows, is_cyclic) = crate::arithmetic::ring_switch::relation_a_rows_or_cyclic(
-            backend,
-            prepared,
-            z,
-            self.global.centered_coeffs_page_aligned_bytes(),
-            self.global.centered_inf_norm(),
-            n_a,
-        )?;
+        // SAFETY: `z` borrows the complete coefficient slice, and any backing extent
+        // comes from its owning PageAlignedBuffer in `self.global`.
+        let (rows, is_cyclic) = unsafe {
+            crate::arithmetic::ring_switch::relation_a_rows_or_cyclic(
+                backend,
+                prepared,
+                z,
+                self.global.centered_coeffs_page_aligned_bytes(),
+                self.global.centered_inf_norm(),
+                n_a,
+            )
+        }?;
         if rows.len() != n_a {
             return Err(AkitaError::Internal(
                 "A-relation kernel returned an unexpected row count".into(),

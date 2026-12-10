@@ -101,7 +101,16 @@ pub struct SingleI8NttInput<'a> {
 }
 
 pub trait CyclicQuotientDevice: Debug + Send + Sync {
-    fn centered_i32_cyclic(
+    /// # Safety
+    /// `matrix.matrix_limbs` must start on a 16 KiB boundary and have at least
+    /// `matrix.matrix_backing_bytes` initialized, readable bytes. Keep that range
+    /// allocated, readable, and immutable through the call and until any value
+    /// installed in `matrix_device_cache` is destroyed, even if taken out of the
+    /// cell. The cache must belong exclusively to that allocation.
+    ///
+    /// If `z_backing_bytes` is `Some(bytes)`, `z_flat` must start on a 16 KiB
+    /// boundary and have at least `bytes` initialized, immutable bytes for this call.
+    unsafe fn centered_i32_cyclic(
         &self,
         matrix: &CyclicMatrixView<'_>,
         z_flat: &[i32],
@@ -109,16 +118,21 @@ pub trait CyclicQuotientDevice: Debug + Send + Sync {
         max_allowed_abs: u64,
     ) -> Option<Result<Vec<i32>, AkitaError>>;
 
-    fn multi_slice_i8_cyclic(
+    /// # Safety
+    /// The matrix backing and cache must satisfy the contract of
+    /// [`Self::centered_i32_cyclic`]. If `input.t_hat_backing_bytes` is `Some(bytes)`,
+    /// `input.t_hat_flat` must start on a 16 KiB boundary and have at least
+    /// `bytes` initialized, immutable bytes for this call.
+    unsafe fn multi_slice_i8_cyclic(
         &self,
         matrix: &CyclicMatrixView<'_>,
         input: &MultiSliceCyclicInput<'_>,
     ) -> Option<Result<Vec<i32>, AkitaError>>;
 
     /// # Safety
-    /// When `input.matrix_backing_bytes` is `Some(bytes)`, `input.matrix_limbs.as_ptr()` must
-    /// be 16 KiB-aligned with at least `bytes` initialized bytes, and any `matrix_device_cache`
-    /// must drop strictly before the allocation is mutated or freed.
+    /// If `input.matrix_backing_bytes` is `Some(bytes)`, `input.matrix_limbs`
+    /// must satisfy the matrix backing and cache lifetime contract of
+    /// [`Self::centered_i32_cyclic`] for that byte count.
     unsafe fn single_i8_ntt(
         &self,
         _input: &SingleI8NttInput<'_>,

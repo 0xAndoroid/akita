@@ -620,10 +620,10 @@ fn centered_cyclic_and_ring_switch_cpu_fallbacks_match_schoolbook() {
             })
             .collect();
         let rhs: Vec<_> = z.iter().map(centered_i32_ring).collect();
+        // SAFETY: no zero-copy Z backing extent is supplied.
+        let rows = unsafe { centered_cyclic_rows::<F, D>(&slot, n_a, &z, None, max_abs) };
         assert_eq!(
-            centered_cyclic_rows::<F, D>(&slot, n_a, &z, None, max_abs)
-                .unwrap()
-                .unwrap(),
+            rows.unwrap().unwrap(),
             schoolbook(&flat_rows, n_a, &rhs, false),
         );
     }
@@ -650,9 +650,11 @@ fn centered_cyclic_and_ring_switch_cpu_fallbacks_match_schoolbook() {
     let cached_backend = CpuBackend::<F, F>::with_test_ring_switch_cache_limit(usize::MAX).unwrap();
     let uncached_backend = CpuBackend::<F, F>::with_test_ring_switch_cache_limit(0).unwrap();
     for (backend, expect_cyclic) in [(&cached_backend, true), (&uncached_backend, false)] {
-        let (rows, is_cyclic) =
+        // SAFETY: no zero-copy Z backing extent is supplied.
+        let (rows, is_cyclic) = unsafe {
             relation_a_rows_or_cyclic::<F, F, D>(backend, &prepared, &z_small, None, 8, n_a)
-                .unwrap();
+        }
+        .unwrap();
         assert_eq!(is_cyclic, expect_cyclic);
         assert_eq!(
             rows,
@@ -694,9 +696,13 @@ fn centered_cyclic_and_ring_switch_cpu_fallbacks_match_schoolbook() {
         })
         .collect();
     for backend in [&cached_backend, &uncached_backend] {
-        let actual = RingSwitchRelationKernel::<RingSwitchRelationView<'_, D>, F, D>::relation_b_multi_slice_cyclic_rows(
-            backend, &prepared, &t_hat_planes, None, &plan,
-        ).unwrap();
+        // SAFETY: no zero-copy digit backing extent is supplied.
+        let actual = unsafe {
+            RingSwitchRelationKernel::<RingSwitchRelationView<'_, D>, F, D>::relation_b_multi_slice_cyclic_rows(
+                backend, &prepared, &t_hat_planes, None, &plan,
+            )
+        }
+        .unwrap();
         assert_eq!(actual, expected_b);
     }
 }

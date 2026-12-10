@@ -965,7 +965,14 @@ macro_rules! dispatch_cyclic_device {
     }};
 }
 
-fn try_device_centered_cyclic<F: Field + CanonicalEncoding, const K: usize, const D: usize>(
+/// # Safety
+/// When `z_backing_bytes` is supplied, it must describe initialized, immutable
+/// page-aligned backing storage for `z_folded_rings` that stays live for the call.
+unsafe fn try_device_centered_cyclic<
+    F: Field + CanonicalEncoding,
+    const K: usize,
+    const D: usize,
+>(
     base: &CyclicNttBaseView<'_, K, D>,
     num_rows: usize,
     z_folded_rings: &[[i32; D]],
@@ -989,12 +996,16 @@ fn try_device_centered_cyclic<F: Field + CanonicalEncoding, const K: usize, cons
         return None;
     }
     let result = with_cyclic_matrix_view(base, num_rows, width, |view| {
-        device.centered_i32_cyclic(
-            view,
-            z_folded_rings.as_flattened(),
-            z_backing_bytes,
-            declared_bound,
-        )
+        // SAFETY: the matrix view borrows its PageAlignedBuffer, which destroys the
+        // cached value before mutating or freeing the pages. The caller vouches for Z's extent.
+        unsafe {
+            device.centered_i32_cyclic(
+                view,
+                z_folded_rings.as_flattened(),
+                z_backing_bytes,
+                declared_bound,
+            )
+        }
     })?;
     Some(
         result
@@ -1002,7 +1013,10 @@ fn try_device_centered_cyclic<F: Field + CanonicalEncoding, const K: usize, cons
     )
 }
 
-fn try_device_multi_slice_i8_cyclic<
+/// # Safety
+/// When `t_hat_backing_bytes` is supplied, it must describe initialized, immutable
+/// page-aligned backing storage for `t_hat_planes` that stays live for the call.
+unsafe fn try_device_multi_slice_i8_cyclic<
     F: Field + CanonicalEncoding,
     const K: usize,
     const D: usize,
@@ -1055,7 +1069,9 @@ fn try_device_multi_slice_i8_cyclic<
         digit_bound,
     };
     let result = with_cyclic_matrix_view(base, n_b, width, |view| {
-        device.multi_slice_i8_cyclic(view, &input)
+        // SAFETY: the matrix view borrows its PageAlignedBuffer, which destroys the
+        // cached value before mutating or freeing the pages. The caller vouches for the digit extent.
+        unsafe { device.multi_slice_i8_cyclic(view, &input) }
     })?;
     Some(
         result.and_then(|limbs| {
@@ -1064,20 +1080,29 @@ fn try_device_multi_slice_i8_cyclic<
     )
 }
 
-fn centered_cyclic_rows_with_base<F: Field + CanonicalEncoding, const K: usize, const D: usize>(
+/// # Safety
+/// The optional Z backing extent must satisfy [`try_device_centered_cyclic`].
+unsafe fn centered_cyclic_rows_with_base<
+    F: Field + CanonicalEncoding,
+    const K: usize,
+    const D: usize,
+>(
     base: &CyclicNttBaseView<'_, K, D>,
     num_rows: usize,
     z_folded_rings: &[[i32; D]],
     z_backing_bytes: Option<usize>,
     z_folded_max_abs: u32,
 ) -> Option<Result<Vec<CyclotomicRing<F, D>>, AkitaError>> {
-    if let Some(res) = try_device_centered_cyclic::<F, K, D>(
-        base,
-        num_rows,
-        z_folded_rings,
-        z_backing_bytes,
-        z_folded_max_abs,
-    ) {
+    // SAFETY: the caller guarantees the optional Z backing extent.
+    if let Some(res) = unsafe {
+        try_device_centered_cyclic::<F, K, D>(
+            base,
+            num_rows,
+            z_folded_rings,
+            z_backing_bytes,
+            z_folded_max_abs,
+        )
+    } {
         return Some(res);
     }
     let width = z_folded_rings.len();
@@ -1156,24 +1181,31 @@ fn centered_cyclic_rows_with_base<F: Field + CanonicalEncoding, const K: usize, 
     Some(Ok(rows))
 }
 
-pub(crate) fn centered_cyclic_rows<'a, F: Field + CanonicalEncoding, const D: usize>(
+/// # Safety
+/// The optional Z backing extent must satisfy [`try_device_centered_cyclic`].
+pub(crate) unsafe fn centered_cyclic_rows<'a, F: Field + CanonicalEncoding, const D: usize>(
     cyclic_slot: impl Into<CyclicNttSlot<'a, D>>,
     num_rows: usize,
     z_folded_rings: &[[i32; D]],
     z_backing_bytes: Option<usize>,
     z_folded_max_abs: u32,
 ) -> Option<Result<Vec<CyclotomicRing<F, D>>, AkitaError>> {
-    dispatch_cyclic_device!(
-        cyclic_slot,
-        centered_cyclic_rows_with_base,
-        num_rows,
-        z_folded_rings,
-        z_backing_bytes,
-        z_folded_max_abs
-    )
+    // SAFETY: every CRT profile receives the same caller-validated Z backing extent.
+    unsafe {
+        dispatch_cyclic_device!(
+            cyclic_slot,
+            centered_cyclic_rows_with_base,
+            num_rows,
+            z_folded_rings,
+            z_backing_bytes,
+            z_folded_max_abs
+        )
+    }
 }
 
-pub(crate) fn try_multi_slice_i8_cyclic_rows_device<
+/// # Safety
+/// The optional digit backing extent must satisfy [`try_device_multi_slice_i8_cyclic`].
+pub(crate) unsafe fn try_multi_slice_i8_cyclic_rows_device<
     'a,
     F: Field + CanonicalEncoding,
     const D: usize,
@@ -1183,13 +1215,16 @@ pub(crate) fn try_multi_slice_i8_cyclic_rows_device<
     t_hat_backing_bytes: Option<usize>,
     plan: &MultiSliceBPlan<'_>,
 ) -> Option<Result<Vec<CyclotomicRing<F, D>>, AkitaError>> {
-    dispatch_cyclic_device!(
-        cyclic_slot,
-        try_device_multi_slice_i8_cyclic,
-        t_hat_planes,
-        t_hat_backing_bytes,
-        plan
-    )
+    // SAFETY: every CRT profile receives the same caller-validated digit backing extent.
+    unsafe {
+        dispatch_cyclic_device!(
+            cyclic_slot,
+            try_device_multi_slice_i8_cyclic,
+            t_hat_planes,
+            t_hat_backing_bytes,
+            plan
+        )
+    }
 }
 
 #[cfg(test)]
