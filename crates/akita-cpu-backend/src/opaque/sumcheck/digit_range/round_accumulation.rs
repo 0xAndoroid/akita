@@ -115,6 +115,13 @@ fn accumulate_pair_terms_with<E: Field + Unreduced, A: PairSumAcc<E>, const N: u
 }
 
 /// Sum `N` products over the explicit pairs of a split-equality round.
+///
+/// `pair_terms(pair_index, inner_weight)` returns two factor arrays whose
+/// lane-wise products are the pair's terms, already scaled by its inner
+/// equality weight. Each block of the inner table is summed first, then scaled
+/// by its outer weight. Implicit pairs contribute nothing here, so callers use
+/// this directly only for terms that vanish on a constant pair; see
+/// [`accumulate_equality_weighted_values`] for terms that do not.
 pub(super) fn accumulate_equality_weighted_pair_terms<E: Field + Unreduced, const N: usize>(
     first: &[E],
     second: &[E],
@@ -139,6 +146,15 @@ pub(super) fn accumulate_equality_weighted_pair_terms<E: Field + Unreduced, cons
     }
 }
 
+/// Sum per-pair values over a split-equality round.
+///
+/// Explicit pairs contribute `values_at(pair_index)` weighted by their
+/// equality weight; every implicit pair contributes `default_values`.
+///
+/// The explicit part is [`accumulate_equality_weighted_pair_terms`] with the
+/// pair's values as the first factor and its inner equality weight as the
+/// second. That function counts implicit pairs as zero, so the total equality
+/// mass of the implicit suffix times `default_values` is added on top here.
 pub(super) fn accumulate_equality_weighted_values<E: Field + Unreduced, const N: usize>(
     first: &[E],
     second: &[E],
@@ -161,6 +177,8 @@ pub(super) fn accumulate_equality_weighted_values<E: Field + Unreduced, const N:
     values
 }
 
+/// Explicit entries per class below which a block-local histogram would spend
+/// more on scaling its classes than on multiplying each entry's weight.
 const MIN_BLOCK_ENTRIES_PER_CLASS: usize = 8;
 
 fn accumulate_class_weights_with<E: Field + Unreduced, A: PairSumAcc<E>>(
@@ -222,6 +240,16 @@ fn accumulate_class_weights_with<E: Field + Unreduced, A: PairSumAcc<E>>(
     reduced.into_iter().map(A::reduce).collect()
 }
 
+/// Sum class-indexed values over a split-equality round.
+///
+/// Equivalent to [`accumulate_equality_weighted_values`] with
+/// `values_at(index) = class_values(class_at(index))`, for values that depend
+/// on an entry only through a class below `class_count`. The equality weight is
+/// first totalled per class and each class's values are multiplied once, so the
+/// traversal costs at most one multiplication per entry instead of `N`. When
+/// blocks are long relative to `class_count` the per-entry work is additions
+/// only: a block's inner weights are binned by class and the bins are scaled by
+/// the block's outer weight.
 pub(super) fn accumulate_equality_weighted_class_values<E: Field + Unreduced, const N: usize>(
     first: &[E],
     second: &[E],

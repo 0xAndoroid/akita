@@ -399,6 +399,9 @@ fn sparse_mul_acc_terms_generic<T: Copy + Into<i16>, const D: usize>(
     }
 }
 
+/// Accumulate one sparse negacyclic product into a proven-safe i16 partial sum.
+///
+/// The caller must prove that the complete partial sum stays in the i16 range.
 #[inline(always)]
 pub(super) fn sparse_mul_acc<const D: usize>(
     digit_plane: &[i8; D],
@@ -418,6 +421,7 @@ pub(super) fn sparse_mul_acc_terms<const D: usize>(
     sparse_mul_acc_terms_generic(digit_plane, positions, coefficients, acc);
 }
 
+/// Signed-i16 source variant of [`sparse_mul_acc`].
 #[inline(always)]
 pub(super) fn sparse_mul_acc_i16<const D: usize>(
     digit_plane: &[i16; D],

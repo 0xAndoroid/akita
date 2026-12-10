@@ -270,7 +270,8 @@ unsafe fn forward_head<const D: usize, const CENTER: bool, const NEGACYCLIC: boo
     }
 }
 
-/// Forward DIF stages `len, len/2, ..., 1` (after any fused initial stages).
+/// DIF stages `len, len/2, ..., 1`, with canonical `[0, p)` outputs in
+/// bit-reversed order.
 ///
 /// Inputs lie in `[0, 2p)`, or in `(-p, p)` with `centered`; every stage
 /// output lies in `[0, 2p)`. Stages are paired into radix-4 passes so each

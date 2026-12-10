@@ -232,6 +232,11 @@ impl<F: Field, E: MulBaseUnreduced<F>> BaseProductSum<F, E> for CanonicalBasePro
 }
 
 /// Contract setup rows before applying the linear negacyclic residue map.
+///
+/// For row weights `w[r, batch]` and setup rings `M[r, column]`, this computes
+/// one residue kernel for `sum_r w[r, batch] M[r, column]`. Linearity makes it
+/// identical to contracting one residue kernel per row, while avoiding those
+/// repeated recurrences and their temporary vectors.
 pub(super) fn contract_setup_residue_columns<F, E>(
     family: &SetupRows<'_, F>,
     columns: Range<usize>,

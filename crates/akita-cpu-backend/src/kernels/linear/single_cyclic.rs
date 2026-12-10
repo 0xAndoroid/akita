@@ -81,6 +81,13 @@ macro_rules! for_crt_profile {
     };
 }
 
+/// Column-tiled mat-vec for a single pre-decomposed i8 digit vector.
+///
+/// Same tiling strategy as [`mat_vec_mul_ntt_blocks_i8`] but for a single
+/// input vector of i8 digit planes (already decomposed with `log_basis <= 8`).
+/// Tiles the matrix columns to keep each tile in L2, eliminating the full `ntt_vec`
+/// materialization of the non-tiled path.
+/// Tile width is auto-computed from ring parameters and target L2 cache size.
 #[tracing::instrument(skip_all, name = "mat_vec_mul_ntt_single_i8")]
 pub(crate) fn mat_vec_mul_ntt_single_i8<F: Field + CanonicalEncoding, const D: usize>(
     slot: &PreparedNttCache<D>,

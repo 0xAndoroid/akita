@@ -159,6 +159,7 @@ enum DirectRangePrefixState<E: Field> {
         weights: PrefixWeights<E>,
     },
     Round3 {
+        /// Taylor terms of each octet class after round 2.
         octet_terms: Vec<OctetClassTerms<E>>,
         octet_pair_class_weights: Vec<[E; 2]>,
     },
