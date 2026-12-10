@@ -1200,15 +1200,12 @@ unsafe fn pointwise_dot_acc_i32_packed_generic(
             for (&acc, &rhs_base) in acc_ptrs.iter().zip(rhs_bases.iter()) {
                 let mut low = vdupq_n_s64(0);
                 let mut high = vdupq_n_s64(0);
-                let mut l_ptr = l_base;
-                let mut r_ptr = rhs_base.add(j_vec * rhs_j_stride);
-                for _ in 0..count {
-                    let l = vld1q_s32(l_ptr);
-                    let r = vld1q_s32(r_ptr);
+                let r_base = rhs_base.add(j_vec * rhs_j_stride);
+                for col in 0..count {
+                    let l = vld1q_s32(l_base.add(col * lhs_m_stride));
+                    let r = vld1q_s32(r_base.add(col * 4));
                     low = vmlal_s32(low, vget_low_s32(l), vget_low_s32(r));
                     high = vmlal_high_s32(high, l, r);
-                    l_ptr = l_ptr.add(lhs_m_stride);
-                    r_ptr = r_ptr.add(4);
                 }
                 mont_reduce_add_4x_i64(acc, off, low, high, m, p_d, pinv_d);
             }
