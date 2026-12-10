@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use akita_error::{checked, AkitaError};
-use akita_types::{CoefficientPackingGroupSemantics, SubringCoefficientPackingTables};
+use akita_types::CoefficientPackingGroupSemantics;
 use jolt_field::solinas::parallel::*;
 use jolt_field::Field;
 
@@ -387,7 +387,7 @@ impl<E: Field> CpuCoefficientPackingTerms<E> {
 /// Materialize CPU-owned Stage 2 tasks from the validated shared semantics.
 pub(crate) fn prepare_coefficient_packing_linear_terms<E: Field>(
     semantics: CoefficientPackingGroupSemantics<'_, E>,
-    tables: &SubringCoefficientPackingTables<E>,
+    tables: &akita_types::SubringCoefficientPackingTables<E>,
 ) -> Result<PreparedProverLinearTerms<E>, AkitaError> {
     PreparedProverLinearTerms::from_coefficient_packing(CpuCoefficientPackingTerms::new(
         &semantics, tables,

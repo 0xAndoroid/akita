@@ -348,15 +348,28 @@ impl<F: Field + CanonicalEncoding> CpuPreparedSetup<F> {
         self.ntt_slot_build_count.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn with_shared_ntt<const D: usize, R>(
+        &self,
+        key: NttCacheKey,
+        f: impl FnOnce(&PreparedNttCache<D>) -> Result<R, AkitaError>,
+    ) -> Result<R, AkitaError> {
+        if key.ring_d != D {
+            return Err(AkitaError::InvalidSetup(
+                "NTT prefix requirement ring dimension does not match kernel".into(),
+            ));
+        }
+        self.with_shared_ntt_slot::<PreparedNttCache<D>, D, R>(key, f)
+    }
+
     fn with_shared_ntt_slot<T: 'static, const D: usize, R>(
         &self,
         key: NttCacheKey,
         f: impl FnOnce(&T) -> Result<R, AkitaError>,
     ) -> Result<R, AkitaError> {
-        let required = key.num_field_elements()?;
-        if required > self.expanded.shared_matrix.num_field_elements() {
+        let required_num_field_elements = key.num_field_elements()?;
+        if required_num_field_elements > self.expanded.shared_matrix.num_field_elements() {
             return Err(AkitaError::InvalidSetup(format!(
-                "NTT prefix requires {required} field elements but setup has {}",
+                "NTT prefix requires {required_num_field_elements} field elements but setup has {}",
                 self.expanded.shared_matrix.num_field_elements()
             )));
         }
@@ -372,19 +385,6 @@ impl<F: Field + CanonicalEncoding> CpuPreparedSetup<F> {
             .downcast_ref::<T>()
             .ok_or_else(|| AkitaError::Internal("prepared CPU NTT type mismatch".into()))?;
         f(typed)
-    }
-
-    pub(crate) fn with_shared_ntt<const D: usize, R>(
-        &self,
-        key: NttCacheKey,
-        f: impl FnOnce(&PreparedNttCache<D>) -> Result<R, AkitaError>,
-    ) -> Result<R, AkitaError> {
-        if key.ring_d != D {
-            return Err(AkitaError::InvalidSetup(
-                "NTT prefix requirement ring dimension does not match kernel".into(),
-            ));
-        }
-        self.with_shared_ntt_slot::<PreparedNttCache<D>, D, R>(key, f)
     }
 
     pub(crate) fn with_shared_cyclic_ntt<const D: usize, R>(

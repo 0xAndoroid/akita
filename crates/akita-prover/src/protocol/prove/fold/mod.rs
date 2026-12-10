@@ -1,11 +1,11 @@
 use super::*;
 use crate::backend::OperationCtx;
-use crate::backend::{EvaluationTraceDescription, RelationWeightRequest, Stage2OpeningDescription};
+use crate::backend::{EvaluationTraceDescription, Stage2OpeningDescription};
 use akita_transcript::ChallengeCodec;
 use akita_types::GrindingReplay;
 use jolt_field::AdditiveGroup;
 
-use akita_params::{GrindingSite, InnerCommitSecurityRoute, OpeningClaimsLayout};
+use akita_params::{InnerCommitSecurityRoute, OpeningClaimsLayout};
 use akita_types::{
     batch_l2_virtual_evaluations, CoefficientPackingBatchSemantics, DigitRangeEqualityPoint,
     OpeningFamily, PhysicalResponsePlan, RelationRangeImagePlan,
@@ -767,7 +767,7 @@ where
             .clone()
             .unwrap_or_else(|| instance.gamma().iter().copied().map(E::lift_base).collect()),
     };
-    let relation = RelationWeightRequest {
+    let relation = crate::backend::RelationWeightRequest {
         relation: &instance,
         parameters: lp,
         alpha,
@@ -797,7 +797,9 @@ where
     let physical_l2 = prepare_physical_l2_batch::<F, E>(grinding, level, physical_l2)?;
     let compression = prepare_stage2_compression::<F, E, _>(grinding, level, &mut rs)?;
     let batching_coeff =
-        grinding.grinded_ext_challenge::<E>(GrindingSite::Stage2Batch { level: fold_level })?;
+        grinding.grinded_ext_challenge::<E>(akita_params::GrindingSite::Stage2Batch {
+            level: fold_level,
+        })?;
     let Stage2ProveOutput {
         challenges: sumcheck_challenges,
         witness_evaluation: w_eval,

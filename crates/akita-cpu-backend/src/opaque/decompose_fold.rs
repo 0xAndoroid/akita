@@ -110,6 +110,12 @@ impl DecomposeFoldWitness {
         }
     }
 
+    pub fn from_centered_flat<const D: usize>(
+        centered_coeffs_flat: Vec<i32>,
+    ) -> Result<Self, AkitaError> {
+        Self::from_centered_storage::<D>(CenteredStorage::Vec(centered_coeffs_flat))
+    }
+
     pub(crate) fn from_centered_storage<const D: usize>(
         centered_coeffs_flat: CenteredStorage,
     ) -> Result<Self, AkitaError> {
@@ -132,12 +138,6 @@ impl DecomposeFoldWitness {
             expected: D,
             actual: centered_coeffs_flat.as_slice().len(),
         })
-    }
-
-    pub fn from_centered_flat<const D: usize>(
-        centered_coeffs_flat: Vec<i32>,
-    ) -> Result<Self, AkitaError> {
-        Self::from_centered_storage::<D>(CenteredStorage::Vec(centered_coeffs_flat))
     }
 
     /// Construct from a page-aligned flat centered coefficient buffer so large

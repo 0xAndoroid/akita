@@ -40,6 +40,10 @@ impl<E: Field> DenseRelationWeights<E> {
         &mut self.evaluations
     }
 
+    pub(crate) const fn live_len(&self) -> usize {
+        self.live_len
+    }
+
     pub(crate) fn prepare_fold_buffers(
         &mut self,
         next_w_len: usize,
@@ -83,10 +87,6 @@ impl<E: Field> DenseRelationWeights<E> {
             std::mem::take(&mut self.witness_scratch),
             std::mem::take(&mut self.dense_scratch),
         )
-    }
-
-    pub(crate) const fn live_len(&self) -> usize {
-        self.live_len
     }
 
     pub(crate) fn terminal_weight(&self) -> Result<E, AkitaError> {

@@ -200,15 +200,22 @@ trait BaseProductSum<F: Field, E: MulBaseUnreduced<F>> {
 }
 
 struct DelayedBaseProductSum<E: Unreduced>(E::Product);
-impl<F: Field, E: MulBaseUnreduced<F>> BaseProductSum<F, E> for DelayedBaseProductSum<E> {
+
+impl<F, E> BaseProductSum<F, E> for DelayedBaseProductSum<E>
+where
+    F: Field,
+    E: MulBaseUnreduced<F>,
+{
     #[inline(always)]
     fn zero() -> Self {
         Self(E::Product::zero())
     }
+
     #[inline(always)]
     fn add_product(&mut self, weight: E, coefficient: F) {
         self.0 += weight.mul_base_unreduced(coefficient);
     }
+
     #[inline(always)]
     fn finish(self) -> E {
         E::reduce_product(self.0)
@@ -216,15 +223,22 @@ impl<F: Field, E: MulBaseUnreduced<F>> BaseProductSum<F, E> for DelayedBaseProdu
 }
 
 struct CanonicalBaseProductSum<E>(E);
-impl<F: Field, E: MulBaseUnreduced<F>> BaseProductSum<F, E> for CanonicalBaseProductSum<E> {
+
+impl<F, E> BaseProductSum<F, E> for CanonicalBaseProductSum<E>
+where
+    F: Field,
+    E: MulBaseUnreduced<F>,
+{
     #[inline(always)]
     fn zero() -> Self {
         Self(E::zero())
     }
+
     #[inline(always)]
     fn add_product(&mut self, weight: E, coefficient: F) {
         self.0 += weight.mul_base(coefficient);
     }
+
     #[inline(always)]
     fn finish(self) -> E {
         self.0

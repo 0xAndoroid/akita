@@ -575,6 +575,29 @@ impl<const D: usize> FoldAccumulator<'_, D> {
     }
 }
 
+pub(crate) fn element_partitioned_decompose_fold<S: BlockDigits<D>, const D: usize>(
+    source: &S,
+    challenges: &[SparseChallenge],
+    chunk_ranges: &[Range<usize>],
+    num_positions_per_block: usize,
+    shape: DigitShape,
+) -> Result<Vec<Vec<[i32; D]>>, AkitaError> {
+    element_partitioned_decompose_fold_map(
+        source,
+        challenges,
+        chunk_ranges,
+        num_positions_per_block,
+        shape,
+        |inner_width, fill| {
+            let mut out = vec![[0i32; D]; inner_width];
+            if inner_width != 0 {
+                fill(&mut out)?;
+            }
+            Ok(out)
+        },
+    )
+}
+
 #[derive(Clone, Copy)]
 struct PartitionedFoldPlan {
     num_positions_per_block: usize,
@@ -710,29 +733,6 @@ fn element_partitioned_decompose_fold_map<S: BlockDigits<D>, R, const D: usize>(
             )
         })
         .collect()
-}
-
-pub(crate) fn element_partitioned_decompose_fold<S: BlockDigits<D>, const D: usize>(
-    source: &S,
-    challenges: &[SparseChallenge],
-    chunk_ranges: &[Range<usize>],
-    num_positions_per_block: usize,
-    shape: DigitShape,
-) -> Result<Vec<Vec<[i32; D]>>, AkitaError> {
-    element_partitioned_decompose_fold_map(
-        source,
-        challenges,
-        chunk_ranges,
-        num_positions_per_block,
-        shape,
-        |inner_width, fill| {
-            let mut out = vec![[0i32; D]; inner_width];
-            if inner_width != 0 {
-                fill(&mut out)?;
-            }
-            Ok(out)
-        },
-    )
 }
 
 pub(crate) fn element_partitioned_decompose_fold_witnesses<S: BlockDigits<D>, const D: usize>(

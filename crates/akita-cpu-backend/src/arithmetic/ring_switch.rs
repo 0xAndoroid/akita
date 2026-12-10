@@ -9,7 +9,9 @@ use crate::kernels::linear::{
     DigitRelationRows, FusedQuotientRows, MultiSliceBPlan,
 };
 use crate::opaque::plans::RingSwitchRelationRows;
-use crate::opaque::{RingSwitchRelationKernel, RingSwitchRelationPlan, RingSwitchRelationView};
+use crate::opaque::RingSwitchRelationKernel;
+use crate::opaque::RingSwitchRelationPlan;
+use crate::opaque::RingSwitchRelationView;
 use akita_algebra::CyclotomicRing;
 use akita_error::AkitaError;
 use akita_types::{centered_quotient_requires_i16_tail_for_field, NttCacheKey, NttTransformDomain};
@@ -91,7 +93,7 @@ fn cached_b_a_rows<F: Field + CanonicalEncoding, const D: usize>(
                     })
                 });
             }
-            fused_split_eq_quotients_prover_bounds(
+            let rows = fused_split_eq_quotients_prover_bounds(
                 negacyclic_ntt,
                 cyclic_ntt,
                 plan.n_b,
@@ -100,7 +102,8 @@ fn cached_b_a_rows<F: Field + CanonicalEncoding, const D: usize>(
                 z,
                 z_inf_norm,
                 plan.log_basis_outer,
-            )
+            )?;
+            Ok(rows)
         })
     })
 }

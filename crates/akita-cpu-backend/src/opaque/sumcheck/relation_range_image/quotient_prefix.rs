@@ -29,7 +29,6 @@ use super::*;
 use crate::opaque::sumcheck::relation_range_image::evaluation_trace::PreparedLaneWeights;
 use crate::opaque::sumcheck::{add_assign_all, parallel_tasks, sum_partials};
 use akita_algebra::eq_poly::EqPolynomial;
-use std::ops::Range;
 
 /// Maximum number of coefficient rounds served from the compact witness.
 const MAX_PREFIX_ROUNDS: usize = 6;
@@ -528,7 +527,7 @@ fn lookup_pairs<E: Field + Unreduced, const G: usize, const SKIP_LINEAR: bool>(
     classes: &[u16],
     eq_low: &[E],
     eq_high: &[E],
-    pairs: Range<usize>,
+    pairs: std::ops::Range<usize>,
     mut out: Option<&mut [E]>,
 ) -> [E; 3] {
     let low_mask = eq_low.len() - 1;

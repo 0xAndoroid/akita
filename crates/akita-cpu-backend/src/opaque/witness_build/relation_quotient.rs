@@ -18,7 +18,6 @@ use akita_error::AkitaError;
 use akita_params::{
     CommitmentRingDims, CommitmentSliceGeometry, CommittedGroupParams, RelationRowGeometry,
 };
-use akita_serialization::AkitaSerialize;
 use akita_types::{OpeningFamily, RingRelationGroupOpening, RingVec};
 use jolt_field::solinas::parallel::*;
 use jolt_field::{CanonicalEncoding, Field, Ring};
@@ -84,7 +83,7 @@ fn parallel_accumulate_a_rows<F, const D: usize, const CYCLIC: bool>(
     consistency_rows: Option<&[CyclotomicRing<F, D>]>,
 ) -> Result<Vec<[F; D]>, AkitaError>
 where
-    F: Field + CanonicalEncoding + AkitaSerialize + Ring + Send + Sync,
+    F: Field + CanonicalEncoding + akita_serialization::AkitaSerialize + Ring + Send + Sync,
 {
     let challenge_count = challenges.len();
     let expected_relation_rows = challenge_count.checked_mul(row_rank).ok_or_else(|| {
@@ -742,6 +741,7 @@ where
             .ok_or_else(|| {
                 AkitaError::Internal("relation quotient A RHS offset overflow".into())
             })?;
+
         let b_range = lp.commitment_row_range(opening_batch, group_index)?;
         if b_range.len() != n_b {
             return Err(AkitaError::Internal(

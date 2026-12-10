@@ -51,6 +51,32 @@ fn decompose_rows_i8_into<F: Field + CanonicalEncoding, const D: usize>(
         });
 }
 
+/// Project recomposed A-role rows into native role rings and decompose them.
+///
+/// The output order within each block is
+/// `[A row][role subcolumn][digit][role coefficient]`. Skips decomposition for
+/// all-zero blocks and leaves their digit buffers zeroed.
+pub(crate) fn decompose_commit_blocks_into<F, const D_A: usize, const D_ROLE: usize>(
+    rows: &[&[CyclotomicRing<F, D_A>]],
+    num_digits_open: usize,
+    log_basis: u32,
+) -> Result<DigitBlocks, AkitaError>
+where
+    F: Field + CanonicalEncoding,
+{
+    let mut out = DigitBlocks::zeroed(
+        commit_block_sizes::<F, D_A, D_ROLE>(rows, num_digits_open)?,
+        D_ROLE,
+    )?;
+    fill_commit_blocks(
+        rows,
+        out.split_typed_blocks_mut::<D_ROLE>()?,
+        num_digits_open,
+        log_basis,
+    );
+    Ok(out)
+}
+
 fn commit_block_sizes<F, const D_A: usize, const D_ROLE: usize>(
     rows: &[&[CyclotomicRing<F, D_A>]],
     num_digits_open: usize,
@@ -98,32 +124,6 @@ fn fill_commit_blocks<F, const D_A: usize, const D_ROLE: usize>(
         .for_each(|(dst, &block_rows)| {
             decompose_commit_block_rows_into(block_rows, dst, &params);
         });
-}
-
-/// Project recomposed A-role rows into native role rings and decompose them.
-///
-/// The output order within each block is
-/// `[A row][role subcolumn][digit][role coefficient]`. Skips decomposition for
-/// all-zero blocks and leaves their digit buffers zeroed.
-pub(crate) fn decompose_commit_blocks_into<F, const D_A: usize, const D_ROLE: usize>(
-    rows: &[&[CyclotomicRing<F, D_A>]],
-    num_digits_open: usize,
-    log_basis: u32,
-) -> Result<DigitBlocks, AkitaError>
-where
-    F: Field + CanonicalEncoding,
-{
-    let mut out = DigitBlocks::zeroed(
-        commit_block_sizes::<F, D_A, D_ROLE>(rows, num_digits_open)?,
-        D_ROLE,
-    )?;
-    fill_commit_blocks(
-        rows,
-        out.split_typed_blocks_mut::<D_ROLE>()?,
-        num_digits_open,
-        log_basis,
-    );
-    Ok(out)
 }
 
 pub(crate) fn decompose_commit_blocks_prover_into<F, const D_A: usize, const D_ROLE: usize>(
