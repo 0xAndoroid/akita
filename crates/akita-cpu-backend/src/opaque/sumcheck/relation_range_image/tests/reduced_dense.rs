@@ -41,13 +41,13 @@ fn assert_reduced_dense_matches_factored(
     let coeff_count = 1usize << coefficient_bits;
     let lane_capacity = 1usize << lane_bits;
     let stage1_point = (0..lane_bits + coefficient_bits)
-        .map(|index| F::from_u64(13 + 5 * index as u64))
+        .map(|index| F::from_u64(17 + index as u64))
         .collect::<Vec<_>>();
     let common = (0..coeff_count)
-        .map(|index| F::from_u64(31 + 3 * index as u64))
+        .map(|index| F::from_u64(29 + index as u64))
         .collect::<Vec<_>>();
     let lanes = (0..lane_capacity)
-        .map(|index| F::from_u64(47 + 7 * index as u64))
+        .map(|index| F::from_u64(41 + 3 * index as u64))
         .collect::<Vec<_>>();
     let params = Stage2Params {
         stage1_point: &stage1_point,
