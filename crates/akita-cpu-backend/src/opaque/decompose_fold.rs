@@ -4,8 +4,6 @@ use crate::page_aligned::{PageAlignedBuffer, PAGE_ALIGN_BYTES};
 use akita_error::AkitaError;
 use jolt_field::solinas::parallel::*;
 
-/// Owned flat centered `i32` coefficient storage, page-aligned when large
-/// enough to benefit from zero-copy device mapping.
 #[derive(Debug)]
 pub(crate) enum CenteredStorage {
     Vec(Vec<i32>),

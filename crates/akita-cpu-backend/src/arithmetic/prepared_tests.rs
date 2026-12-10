@@ -647,7 +647,6 @@ fn neg_key(num_ring_elements: usize) -> NttCacheKey {
 fn digit_mat_vec_device_lifecycle_snapshot_and_concurrency() {
     let setup = AkitaProverSetup::<F>::generate_with_capacity(8, 1, setup_capacity(16)).unwrap();
 
-    // 1. Attach, zero-element slot rejection, snapshot transfer, and drop lifecycle.
     let prepared = CpuPreparedSetup::new(Arc::clone(&setup.expanded));
     let device: Arc<dyn DigitMatVecDevice> = Arc::new(DummyDigitMatVecDevice);
     let device_weak = Arc::downgrade(&device);
@@ -692,7 +691,6 @@ fn digit_mat_vec_device_lifecycle_snapshot_and_concurrency() {
     drop(prepared_b);
     assert!(device_weak.upgrade().is_none());
 
-    // 2. Reusing NTT slots preserves target's own device record.
     let (src, dst) = (
         CpuPreparedSetup::new(Arc::clone(&setup.expanded)),
         CpuPreparedSetup::new(Arc::clone(&setup.expanded)),
@@ -714,7 +712,6 @@ fn digit_mat_vec_device_lifecycle_snapshot_and_concurrency() {
     ));
     assert_eq!(dst.shared_ntt_cache_metrics().unwrap()[0].key, neg_key(4));
 
-    // 3. Concurrent single-flight build + concurrent slot publish/growth.
     let conc = CpuPreparedSetup::new(Arc::clone(&setup.expanded));
     let (barrier, builds) = (Barrier::new(2), AtomicUsize::new(0));
     let (first, second) = thread::scope(|scope| {
@@ -768,7 +765,6 @@ fn digit_mat_vec_device_lifecycle_snapshot_and_concurrency() {
     ));
     assert_eq!(conc2.shared_ntt_cache_metrics().unwrap()[0].key, neg_key(8));
 
-    // 4. Device build errors propagate instead of silently falling back to None.
     let err_setup = CpuPreparedSetup::new(Arc::clone(&setup.expanded));
     let err = err_setup
         .digit_mat_vec_device(

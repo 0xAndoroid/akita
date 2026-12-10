@@ -411,7 +411,6 @@ where
     Ok(())
 }
 
-/// Recursive and terminal folds after the root, then the transcript finish.
 fn prove_recursive_folds<Cfg: CommitmentConfig>(
     registry: &BackendRegistry<'_, Cfg>,
     owners: &[BackendId],

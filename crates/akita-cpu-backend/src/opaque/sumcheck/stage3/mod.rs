@@ -44,7 +44,7 @@ pub struct CpuStage3Session<F: Field, E: Field> {
 }
 
 enum Stage3Setup<F: Field, E: Field> {
-    Bound(SetupProductSumcheck<F, E>),
+    Bound(Box<SetupProductSumcheck<F, E>>),
     Prepared(Vec<super::setup_batch::CpuPreparedSetupQuery<E>>),
 }
 
@@ -91,7 +91,7 @@ where
         };
         let claim = statement.input_claim(coefficients)?;
         let kernel = self.begin_setup_batch(statement, std::mem::take(prepared), coefficients)?;
-        session.setup = Stage3Setup::Bound(kernel);
+        session.setup = Stage3Setup::Bound(Box::new(kernel));
         Ok(claim)
     }
 
@@ -135,8 +135,7 @@ where
                 "Stage 3 parameters differ from the admitted proof".into(),
             ));
         }
-        // Scope the Metal setup pin to this Stage-3 session so 256 MiB is not held
-        // pinned across Stages 0..7 of subsequent warm proofs.
+        // Scope the device setup pin to this Stage-3 session so it drops before the next proof.
         let pinned_setup = Arc::new(PinnedSetupMatrix::new(Arc::clone(
             &self.prepared()?.expanded,
         )));
@@ -169,7 +168,7 @@ where
             CpuStage3Session {
                 binding,
                 lease,
-                setup: Stage3Setup::Bound(setup),
+                setup: Stage3Setup::Bound(Box::new(setup)),
             },
         ))
     }
@@ -401,8 +400,6 @@ struct PreparedGroupWeights<'a, E: Field> {
     z_eq: Vec<E>,
 }
 
-/// Fast parallel materialization of `plan.materialize_setup_index_weights(alpha)`
-/// padded directly to `padded_len >= plan.required()`.
 pub(crate) fn materialize_setup_index_weights_fast<E: Field>(
     plan: &SetupContributionPlan<E>,
     alpha: E,

@@ -20,9 +20,7 @@ mod class_indexed_state;
 mod compact_digit_source;
 mod device;
 pub(crate) mod direct_range_leaf;
-pub use device::{
-    RangeDevice, RangeDeviceFactory, RangeDeviceRound, RangePrefixWeights, ResidentPrefixWeights,
-};
+pub use device::{RangeDevice, RangeDeviceFactory, RangeDeviceRound, ResidentPrefixWeights};
 pub use range_poly::OctetClassTerms;
 pub(crate) mod exact_prefix;
 mod range_class_tables;

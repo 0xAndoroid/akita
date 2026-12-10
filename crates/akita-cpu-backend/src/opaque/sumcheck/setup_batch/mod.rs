@@ -64,7 +64,7 @@ where
         mut prepared: Vec<Self::PreparedQuery>,
         coefficients: &[E],
     ) -> Result<Self::BatchKernel, AkitaError> {
-        // Scope the Metal setup pin to this Stage-3 batch so it drops immediately after.
+        // Scope the device setup pin to this Stage-3 batch so it drops immediately after.
         let pinned_setup = Arc::new(PinnedSetupMatrix::new(Arc::clone(
             &self.prepared()?.expanded,
         )));

@@ -48,8 +48,6 @@ impl HistogramTaskPlan {
     }
 }
 
-/// Choose at most one class table per Rayon worker without letting the
-/// aggregate class-table allocation exceed the fixed byte budget.
 fn histogram_task_plan<E>(tiles: usize, num_classes: usize, workers: usize) -> HistogramTaskPlan {
     let table_bytes = num_classes * 2 * size_of::<E>();
     let max_tables = (HISTOGRAM_BUFFER_BUDGET_BYTES / table_bytes).max(1);
@@ -137,7 +135,6 @@ impl<'a> OctetClassReader<'a> {
         classes
     }
 
-    /// Decode classes of `octets` into a reusable buffer.
     fn classes_into(&self, octets: Range<usize>, classes: &mut Vec<u16>) {
         classes.clear();
         match self.width {

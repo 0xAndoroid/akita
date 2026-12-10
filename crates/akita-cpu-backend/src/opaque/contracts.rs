@@ -26,7 +26,6 @@ where
         plan: RingSwitchRelationPlan,
     ) -> Result<RingSwitchRelationRows<F, D>, AkitaError>;
 
-    /// Batched multi-slice cyclic B rows from the flat `t_hat` digit planes.
     fn relation_b_multi_slice_cyclic_rows(
         &self,
         prepared: &Self::PreparedSetup,

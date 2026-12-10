@@ -14,20 +14,18 @@ use std::any::Any;
 use std::mem::size_of_val;
 use std::sync::OnceLock;
 
-/// Prover-only cyclic NTT matrix storage with page-aligned backing for zero-copy
-/// device mapping.
 #[derive(Debug)]
 pub(crate) enum ProverCyclicNttCache<const D: usize> {
     Q32 {
-        params: CrtNttParamSet<i32, Q32_NUM_PRIMES, D>,
+        params: Box<CrtNttParamSet<i32, Q32_NUM_PRIMES, D>>,
         cyclic: ProverCyclicRows<CyclotomicCrtNtt<i32, Q32_NUM_PRIMES, D>>,
     },
     Q64 {
-        params: CrtNttParamSet<i32, Q64_NUM_PRIMES, D>,
+        params: Box<CrtNttParamSet<i32, Q64_NUM_PRIMES, D>>,
         cyclic: ProverCyclicRows<CyclotomicCrtNtt<i32, Q64_NUM_PRIMES, D>>,
     },
     Q128 {
-        params: CrtNttParamSet<i32, Q128_NUM_PRIMES, D>,
+        params: Box<CrtNttParamSet<i32, Q128_NUM_PRIMES, D>>,
         cyclic: ProverCyclicRows<CyclotomicCrtNtt<i32, Q128_NUM_PRIMES, D>>,
     },
 }
@@ -121,7 +119,7 @@ macro_rules! cyclic_base_accessor {
                         cyclic: cyclic.as_slice(),
                         backing_bytes: cyclic.backing_bytes(),
                         device_cache: cyclic.device_cache(),
-                        params,
+                        params: params.as_ref(),
                     })
                 }
                 CyclicNttSlotInner::Prover(_) => None,
@@ -152,9 +150,9 @@ pub(crate) fn prepare_prover_cyclic_ntt_cache<F: Field + CanonicalEncoding, cons
     let rings = view.as_slice();
     macro_rules! build {
         ($variant:ident, $params:expr) => {{
-            let params = $params;
+            let params = Box::new($params);
             let cyclic = ProverCyclicRows::from_par_map(rings, |ring| {
-                CyclotomicCrtNtt::from_ring_cyclic(ring, &params)
+                CyclotomicCrtNtt::from_ring_cyclic(ring, params.as_ref())
             });
             Ok(ProverCyclicNttCache::$variant { params, cyclic })
         }};

@@ -115,12 +115,9 @@ pub(super) fn digit_rows_within_digit_bound<const D: usize>(
     -bound <= i16::from(low) && i16::from(high) < bound
 }
 
-/// Digits one worker scans for their extremes; a vector of several tiles
-/// is worth waking the pool for.
 #[cfg(feature = "parallel")]
 const PARALLEL_BOUND_SCAN_TILE: usize = 1 << 20;
 
-/// Prover-only parallel variant of [`digit_rows_within_digit_bound`].
 #[inline]
 pub(super) fn digit_rows_within_digit_bound_parallel<const D: usize>(
     rows: &[[i8; D]],
@@ -192,7 +189,6 @@ pub(super) fn validate_digit_rows_for_log_basis<const D: usize>(
     }
 }
 
-/// Prover-only parallel variant of [`validate_digit_rows_for_log_basis`].
 #[inline]
 pub(super) fn validate_digit_rows_for_log_basis_parallel<const D: usize>(
     rows: &[[i8; D]],

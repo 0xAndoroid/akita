@@ -169,8 +169,6 @@ impl<T> PageAlignedBuffer<T> {
     pub fn device_cache(&self) -> &OnceLock<Box<dyn Any + Send + Sync>> {
         &self.device_cache
     }
-    /// Allocates `len` zero-initialized elements on 16 KiB-aligned pages.
-    ///
     /// # Safety
     /// The all-zero bit pattern must be a valid value of `T`.
     unsafe fn zeroed_pod(len: usize) -> Option<Self> {

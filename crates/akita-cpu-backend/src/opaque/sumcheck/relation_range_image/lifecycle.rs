@@ -3,8 +3,6 @@ use akita_error::checked;
 use jolt_poly::UnivariatePoly;
 use std::ops::Range;
 
-/// Inputs needed to build [`AdditionalRelationTerms`] in parallel with
-/// [`CompactQuotientPrefix::new`].
 pub(crate) struct AdditionalRelationSpec<'a, E: Field> {
     pub(crate) domain_len: usize,
     pub(crate) linear_weights: Vec<(usize, E)>,
@@ -116,8 +114,6 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
         )
     }
 
-    /// Create a fused stage-2 prover, overlapping [`AdditionalRelationTerms::new`]
-    /// and its round-0 message with [`CompactQuotientPrefix::new`] when both run.
     #[tracing::instrument(skip_all, name = "RelationRangeImageProver::new")]
     pub(crate) fn new_with_additional_spec(
         input: RelationRangeImageInput<'_, E>,
@@ -312,7 +308,6 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
             }
         };
 
-        // Self-consistency check (debug/test builds only).
         #[cfg(debug_assertions)]
         {
             let compact_ref = match &phase {

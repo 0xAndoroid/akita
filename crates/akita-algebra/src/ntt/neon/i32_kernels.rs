@@ -400,28 +400,22 @@ unsafe fn forward_dif_tail_fused_8_to_1_centered<const D: usize>(
         let u2 = vld1q_s32(a.add(start + 8));
         let u3 = vld1q_s32(a.add(start + 12));
 
-        // Stage len = 8
         let (v0, v2) = dif_butterfly(u0, u2, w8_0, m, fold_len8);
         let (v1, v3) = dif_butterfly(u1, u3, w8_1, m, fold_len8);
-        // Stage len = 4
         let (z0, z1) = dif_butterfly(v0, v1, w4, m, m.neg_two_p);
         let (z2, z3) = dif_butterfly(v2, v3, w4, m, m.neg_two_p);
 
-        // Deinterleave 4x4 in registers (equivalent to vld4q on [z0, z1, z2, z3]).
         let (r0, r1, r2, r3) = transpose_4x4_s32(z0, z1, z2, z3);
 
-        // Stage len = 2
         let s0 = fold_4x_i32(vaddq_s32(r0, r2), m.neg_two_p);
         let d0 = fold_4x_i32(vsubq_s32(r0, r2), m.two_p);
         let (s1, d1) = dif_butterfly(r1, r3, w2, m, m.neg_two_p);
 
-        // Stage len = 1 + exact centering
         let o0 = finish(vaddq_s32(s0, s1), m.neg_two_p);
         let o1 = finish(vsubq_s32(s0, s1), m.two_p);
         let o2 = finish(vaddq_s32(d0, d1), m.neg_two_p);
         let o3 = finish(vsubq_s32(d0, d1), m.two_p);
 
-        // Re-interleave 4x4 in registers and scatter directly to packed j_vec slots.
         let (q0, q1, q2, q3) = transpose_4x4_s32(o0, o1, o2, o3);
         let j_vec = start / 4;
         vst1q_s32(dst_packed.add(j_vec * dst_vec_stride), q0);
@@ -1034,9 +1028,6 @@ unsafe fn pointwise_dot_acc_i32_count<const COUNT: usize>(
 /// Cache-line tile in 4-lane vectors (`8 * 4 * 4 B = 128 B` = 1 Apple Silicon L1 cache line).
 const PACKED_J_TILE_VECS: usize = 8;
 
-/// Reduce one `i64` accumulator pair `(low, high)` (4 lanes) by Montgomery
-/// reduction and accumulate into `acc[off..off + 4]`.
-///
 /// # Safety
 /// Requires NEON; `acc.add(off)` must be valid for a 4-element read/write.
 #[inline(always)]

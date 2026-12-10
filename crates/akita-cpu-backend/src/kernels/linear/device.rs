@@ -596,7 +596,7 @@ pub(crate) fn mat_vec_mul_outer_slices_device<
         };
         #[cfg(feature = "parallel")]
         if work.len() > 1 {
-            // Dedicated scoped threads avoid waiting behind saturated Rayon workers in Stage 0.
+            // Dedicated scoped threads avoid waiting behind saturated Rayon workers.
             let queue = Mutex::new(work.into_iter());
             std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..8usize.min(num_slices * inner_rows.len()))

@@ -71,8 +71,7 @@ pub mod custom_source {
         PolynomialTypeSelection, PreparedExternalInnerCommitment, SignedBlockDecoder, SignedBlocks,
     };
     pub use crate::opaque::sumcheck::digit_range::{
-        OctetClassTerms, RangeDevice, RangeDeviceFactory, RangeDeviceRound, RangePrefixWeights,
-        ResidentPrefixWeights,
+        OctetClassTerms, RangeDevice, RangeDeviceFactory, RangeDeviceRound, ResidentPrefixWeights,
     };
     pub use crate::opaque::sumcheck::relation_range_image::{
         LaneRoundTotals, PrefixDevice, PrefixDeviceFactory, PrefixScanOutput, PrefixSourceSegment,

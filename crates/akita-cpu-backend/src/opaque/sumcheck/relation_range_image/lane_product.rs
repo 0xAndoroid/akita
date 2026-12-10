@@ -30,7 +30,6 @@ impl<E: Field> LaneProduct<E> {
         }
     }
 
-    /// Lane table `q` reusing already-allocated scratch buffers from reduced dense rounds.
     pub(super) fn with_scratch(
         weights: Vec<E>,
         mut witness_scratch: Vec<E>,
@@ -115,7 +114,6 @@ fn fold_pair<E: Fold>(values: &[E], left: usize, fold: &E::Ctx) -> E {
     E::fold_one(fold, even, odd)
 }
 
-/// Prepare `buffer` to overwrite `len` slots without a serial zero-fill.
 fn prepare_uninit_buffer<E: Field>(buffer: &mut Vec<E>, len: usize) -> &mut [MaybeUninit<E>] {
     buffer.clear();
     if buffer.capacity() < len {

@@ -40,8 +40,6 @@ impl<E: Field> DenseRelationWeights<E> {
         &mut self.evaluations
     }
 
-    /// Borrow the active dense table together with reusable ping-pong scratch
-    /// buffers sized to hold at least `next_w_len` and `next_dense_len` entries.
     pub(crate) fn prepare_fold_buffers(
         &mut self,
         next_w_len: usize,
@@ -62,8 +60,6 @@ impl<E: Field> DenseRelationWeights<E> {
         )
     }
 
-    /// Commit a fold written into `dense_scratch` by swapping it into `evaluations`,
-    /// retaining the previous buffer as scratch for the next round.
     pub(crate) fn commit_dense_scratch_fold(&mut self, next_len: usize) {
         debug_assert_eq!(next_len, self.evaluations.len().div_ceil(2));
         debug_assert_eq!(self.dense_scratch.len(), next_len);
@@ -71,8 +67,6 @@ impl<E: Field> DenseRelationWeights<E> {
         self.live_len = self.live_len.div_ceil(2);
     }
 
-    /// Swap a folded witness written into `witness_scratch` into `target`, retaining
-    /// the previous witness buffer as scratch for the next round.
     pub(crate) fn swap_witness_scratch(&mut self, target: &mut Vec<E>) {
         std::mem::swap(target, &mut self.witness_scratch);
     }

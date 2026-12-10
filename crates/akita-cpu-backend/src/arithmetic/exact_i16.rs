@@ -328,11 +328,8 @@ where
             let acc_block_stride = limb_count * D;
             let mut acc_buf =
                 vec![MontCoeff::from_raw(0i32); Q32_NUM_PRIMES * group_len * acc_block_stride];
-            // Single-ring digit scratch (`10 KiB` at `D = 1024, num_digits = 5`)
-            // stays resident in L1D across both primes `k = 0, 1`.
             let mut ring_digits = vec![[0i16; D]; num_digits];
-            // Packed `[k][bi][j_vec][m][4]` RHS tile (`1.28 MiB` per thread at
-            // `BLOCK_TILE = 8, D = 1024, cols_per_group = 20`).
+            // Packed `[k][bi][j_vec][m][4]` RHS tile.
             let mut rhs_tile =
                 vec![MontCoeff::from_raw(0i32); Q32_NUM_PRIMES * BLOCK_TILE * rhs_block_stride];
             let mut active_in_pg: Vec<(usize, usize)> = Vec::with_capacity(group_len);

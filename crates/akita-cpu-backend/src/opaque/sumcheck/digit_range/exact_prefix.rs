@@ -239,8 +239,6 @@ impl ExactPrefixLayout {
         }
     }
 
-    /// Materializes the prefix and accumulates the first materialized round's
-    /// split-equality pair terms in a single memory pass.
     pub(super) fn materialize_and_accumulate_pair_terms<T, E, const N: usize>(
         self,
         value_at: impl Fn(usize) -> T + Sync,
@@ -367,8 +365,6 @@ impl<T: Copy> ExactPrefixTable<T> {
         Ok(())
     }
 
-    /// Folds the table in place and immediately accumulates split-equality pair
-    /// terms for the next round in a single memory pass.
     pub(super) fn fold_and_accumulate_pair_terms<E: Field + Unreduced, const N: usize>(
         &mut self,
         fold_pair: impl Fn(T, T) -> T + Sync,

@@ -18,7 +18,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 /// Minimum `slices * physical_input_width` before routing an outer commitment to
-/// a resident `DigitMatVecDevice`, keeping small concurrent Stage-0 commits on CPU.
+/// a resident `DigitMatVecDevice`, keeping small concurrent outer commits on CPU.
 const OUTER_DEVICE_MIN_RINGS: usize = 1 << 17;
 
 fn validate_outer_commit_rows<'a, F: Field, const D_A: usize, const D_B: usize>(

@@ -202,7 +202,6 @@ impl<F: Field> DensePoly<F> {
 }
 
 impl<F: Field + CanonicalEncoding> DensePoly<F> {
-    /// Device-handle cache tied strictly to the immutable backing of `field_coeffs()`.
     pub(super) fn device_cache(&self) -> &OnceLock<Box<dyn Any + Send + Sync>> {
         &self.device_cache
     }

@@ -268,8 +268,6 @@ where
                 // (the same weight total for every accumulator) is removed
                 // after one reduction per flush.
                 const DIGIT_OFFSET: u64 = 1 << 15;
-                // Terms summed between reductions; far inside the
-                // small-product accumulator's headroom.
                 const FLUSH_POSITIONS: usize = 1 << 10;
                 let mut reduced = zero_vec::<E>(s)?;
                 let mut sums = zero_vec::<<E as Unreduced>::SmallProduct>(s)?;

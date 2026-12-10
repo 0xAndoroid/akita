@@ -109,16 +109,12 @@ pub(crate) fn sum_partials<T: Copy + AddAssign, const N: usize>(
     })
 }
 
-/// A fold output of `len` entries for its tasks to write, so that no thread
-/// fills the allocation before they do.
 pub(crate) fn uninitialized_fold_output<E>(len: usize) -> Vec<MaybeUninit<E>> {
     let mut output = Vec::with_capacity(len);
     output.resize_with(len, MaybeUninit::uninit);
     output
 }
 
-/// Converts an uninitialized fold output into an initialized `Vec<E>`.
-///
 /// # Safety
 /// Every element in `0..output.len()` must have been initialized before calling
 /// this function.

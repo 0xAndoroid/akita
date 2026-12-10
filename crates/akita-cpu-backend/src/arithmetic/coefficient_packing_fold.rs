@@ -527,13 +527,9 @@ pub(crate) fn fold_coefficient_packing_partials<F: Field + Ring>(
     })
 }
 
-/// Terms one task of the parallel fold sums; the sums are exact field
-/// additions, so the split does not change the product.
 #[cfg(feature = "parallel")]
 const PARALLEL_FOLD_TERMS: usize = 8;
 
-/// The reduced product and quotient high half of `challenges` against their
-/// `partial_coordinates`, whose lengths the caller has checked.
 fn fold_terms<F: Field + Ring>(
     geometry: SubringCoefficientPackingGeometry,
     challenges: &[SparseChallenge],

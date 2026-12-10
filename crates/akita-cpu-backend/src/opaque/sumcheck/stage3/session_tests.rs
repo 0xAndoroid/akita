@@ -40,7 +40,7 @@ fn session(
         CpuStage3Session {
             binding,
             lease,
-            setup: Stage3Setup::Bound(setup),
+            setup: Stage3Setup::Bound(Box::new(setup)),
         },
     )
 }
@@ -154,7 +154,7 @@ fn stage3_retains_setup_across_cache_eviction() {
     let mut state = CpuStage3Session {
         binding,
         lease,
-        setup: Stage3Setup::Bound(product),
+        setup: Stage3Setup::Bound(Box::new(product)),
     };
     drop(setup);
     backend
@@ -203,10 +203,6 @@ fn stage3_retains_setup_across_cache_eviction() {
 
 #[test]
 fn setup_product_sumcheck_fused_rounds_and_parallel_scale_match_multilinear_eval() {
-    // 16 rounds total (6 coeff rounds + 10 index rounds) exercises:
-    // - coefficient contraction & folding
-    // - `cfg_join!` overlap of index contraction with in-place weight scaling
-    // - fused double-buffered `fold_and_accumulate_left_round` across all index rounds
     let coeff_len = 64usize;
     let rows = 1024usize;
     let required_rows = 777usize;

@@ -5,8 +5,6 @@ use crate::opaque::sumcheck::{
 };
 use jolt_poly::OmittedConstantPoly;
 
-/// Choose a pair tile width small enough to saturate all workers even when the
-/// split-equality inner block is wide.
 #[inline]
 fn live_prefix_tile_pairs(live_pairs: usize, block_size: usize) -> usize {
     const MIN_SUBBLOCK_TILE_PAIRS: usize = 256;

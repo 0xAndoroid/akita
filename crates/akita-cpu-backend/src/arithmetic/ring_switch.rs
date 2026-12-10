@@ -318,7 +318,6 @@ where
                 return Ok(rows);
             }
         }
-        // CPU fallback: pack each slice and run `relation_b_a_rows`.
         let geometry = plan.geometry;
         let per_block = geometry.ring_elements_per_block_per_polynomial();
         let max_blocks = geometry.max_blocks_per_slice();

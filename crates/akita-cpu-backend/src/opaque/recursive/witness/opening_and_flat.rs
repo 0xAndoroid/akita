@@ -485,14 +485,14 @@ where
             ));
         }
 
-        let single_range = [0..challenges.len()];
+        let single_range = 0..challenges.len();
         let mut chunks = element_partitioned_decompose_fold_witnesses::<_, D>(
             &PackedDigits {
                 digits: self.digits,
                 num_rings: self.live_ring_elems,
             },
             challenges,
-            &single_range,
+            std::slice::from_ref(&single_range),
             num_positions_per_block,
             DigitShape {
                 num_digits: 1,

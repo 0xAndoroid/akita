@@ -169,7 +169,6 @@ mod tests {
                 -1,
             ],
         ];
-        // 5 rings across 2 blocks of 3 (partial tail) plus mixed non-small fallback lanes.
         let mut rings: Vec<_> = extreme_digits
             .iter()
             .map(|d| (d.map(Some), d.map(F::from_i16)))

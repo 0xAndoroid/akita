@@ -55,7 +55,7 @@ pub struct CpuPreparedSetup<F: Field> {
     pub(super) ntt_slot_build_count: AtomicUsize,
 }
 
-// Reserved key `(ring_d, 0, Negacyclic)` stores a per-setup `DeviceRecord` while `CpuPreparedSetup` is frozen.
+// Reserved key `(ring_d, 0, Negacyclic)` stores a per-setup `DeviceRecord` in `shared_ntt`.
 // Lock order: lock `shared_ntt`, clone `Arc<DeviceRecord>`, unlock `shared_ntt`, then lock `DeviceRecord`.
 type DeviceRecord = Mutex<(usize, Option<Arc<dyn DigitMatVecDevice>>)>;
 
@@ -681,9 +681,6 @@ impl<F: Field + CanonicalEncoding> CpuPreparedSetup<F> {
         })
     }
 
-    /// Build one transform of the first `max_elements` shared-matrix
-    /// elements at ring dimension `ring_d`, or of as many as the matrix has.
-    /// A later request within that prefix does not rebuild it.
     pub(crate) fn prewarm_shared_ntt_prefix(
         &self,
         ring_d: usize,
@@ -705,16 +702,11 @@ impl<F: Field + CanonicalEncoding> CpuPreparedSetup<F> {
         )
     }
 
-    /// Build the negacyclic and cyclic transforms of the whole shared matrix
-    /// at ring dimension `ring_d`. Every later request at that dimension is a
-    /// prefix of these slots, so none rebuilds one.
     pub(crate) fn prewarm_shared_ntt(&self, ring_d: usize) -> Result<(), AkitaError> {
         let num_ring_elements = self.expanded.shared_matrix.num_field_elements() / ring_d;
         if num_ring_elements == 0 {
             return Ok(());
         }
-        // Fast hit check: skip thread-scope spawn when both domains already
-        // cover the whole shared matrix (the warm-proof path after transform reuse).
         {
             let slots = self
                 .shared_ntt

@@ -358,7 +358,6 @@ fn construction_rejects_unsorted_linear_weights() {
 
 #[test]
 fn round_message_compact_decoded_matches_folded_oracle_across_strides_and_tail() {
-    // Domain 2^7 = 128, live witness 107 (partial tail across every stride 2..=32).
     let domain_len = 128usize;
     let digits: Vec<i8> = (0..107)
         .map(|i| match i % 7 {

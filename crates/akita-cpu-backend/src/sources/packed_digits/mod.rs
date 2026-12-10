@@ -589,6 +589,14 @@ pub(crate) struct PackedSignedDigitView<'a> {
     len: usize,
 }
 
+pub(crate) type RawPageAlignedStorage<'a> = (
+    &'a [u8],
+    usize,
+    Option<&'a OnceLock<Box<dyn Any + Send + Sync>>>,
+    usize,
+    usize,
+);
+
 impl<'a> PackedSignedDigitView<'a> {
     /// Scan a validated view in independent blocks, without per-digit iterator overhead.
     pub(crate) fn scan_bounds(self) -> SignedDigitBounds {
@@ -810,15 +818,7 @@ impl<'a> PackedSignedDigitView<'a> {
         })
     }
 
-    pub(crate) fn raw_page_aligned_storage(
-        self,
-    ) -> Option<(
-        &'a [u8],
-        usize,
-        Option<&'a OnceLock<Box<dyn Any + Send + Sync>>>,
-        usize,
-        usize,
-    )> {
+    pub(crate) fn raw_page_aligned_storage(self) -> Option<RawPageAlignedStorage<'a>> {
         let backing_bytes = self.backing_bytes?;
         Some((
             self.storage,

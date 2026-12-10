@@ -553,7 +553,6 @@ fn write_aligned_rows_parallel_and_balanced_decompose_match_reference() {
         );
     }
 
-    // Zero-row aligned write still flushes a pending partial block.
     let prefix = [3i8, -4, 1, 2, -1];
     let mut exp_w = PackedSignedDigitWriter::new(256, 4).unwrap();
     exp_w.write_at(0, &prefix).unwrap();

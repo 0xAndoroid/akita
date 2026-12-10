@@ -95,8 +95,6 @@ impl CompactDigitSource {
         use crate::opaque::sumcheck::{assume_initialized_fold_output, uninitialized_fold_output};
         use std::mem::MaybeUninit;
 
-        /// Pairs per parallel task: large enough to outweigh Rayon dispatch while
-        /// keeping L3-L6 class-pair extraction well-balanced across workers.
         const TASK_PAIRS: usize = 1 << 13;
         const CHUNK_PAIRS: usize = 256;
         let view = digits.view();

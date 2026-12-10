@@ -135,7 +135,6 @@ pub(super) fn accumulate_equality_weighted_pair_terms<E: Field + Unreduced, cons
     }
 }
 
-/// Sum per-pair values over a split-equality round, adding implicit suffix mass.
 pub(super) fn accumulate_equality_weighted_values<E: Field + Unreduced, const N: usize>(
     first: &[E],
     second: &[E],
@@ -219,7 +218,6 @@ fn accumulate_class_weights_with<E: Field + Unreduced, A: PairSumAcc<E>>(
     reduced.into_iter().map(A::reduce).collect()
 }
 
-/// Sum class-indexed values over a split-equality round.
 pub(super) fn accumulate_equality_weighted_class_values<E: Field + Unreduced, const N: usize>(
     first: &[E],
     second: &[E],

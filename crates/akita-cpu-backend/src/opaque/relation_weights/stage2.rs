@@ -17,8 +17,6 @@ pub(crate) struct CompiledStage2Weights<E: Field> {
 }
 
 impl<E: Field + Ring> CompiledStage2Weights<E> {
-    /// Check the binary batching and add the response norm at the Stage 1
-    /// point, both of which `plan` carries.
     pub(crate) fn complete_after_stage1<F: Field>(
         &mut self,
         plan: &ValidatedRelationSessionPlan<'_, F, E>,
@@ -128,8 +126,6 @@ impl<E: Field + Ring> CompiledStage2Weights<E> {
     }
 }
 
-/// Choose a power-of-two coefficient block width that aligns every tensor
-/// family for factored accumulation into dense reduced evaluations.
 fn reduced_response_norm_coeff_count<E: Field>(
     point_len: usize,
     families: &[EqPairTensorFamily<E>],

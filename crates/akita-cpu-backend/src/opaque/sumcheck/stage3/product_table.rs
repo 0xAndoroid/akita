@@ -307,8 +307,6 @@ where
         let equality = EqPolynomial::evals(&self.coefficient_challenges)?;
         let setup = &self.setup;
 
-        // Overlap index-table contraction (Metal GPU when available) with
-        // combining/scaling the host index weights.
         let (index_table_res, combined_res) = cfg_join!(
             || -> Result<Vec<E>, AkitaError> {
                 let _span = tracing::info_span!(
